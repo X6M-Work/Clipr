@@ -1,0 +1,282 @@
+//! Pipeline audio : WASAPI (loopback ou process loopback + micro optionnel) → mixeur → AAC → paquets.
+//!
+//! Un seul thread `clipr-audio`, réveillé toutes les 10 ms.
+//! - Supporte Push-to-Talk (avec queue de maintien de 250 ms pour ne pas couper les fins de mots).
+//! - Lorsque `separate_mic` est actif avec jeu + micro, produit 3 pistes synchrones :
+//!   `Main` (mix jeu + micro, lue par défaut partout), `GameOnly` (jeu seul, permet de
+//!   retirer sa voix sans réencodage) et `MicOnly` (micro seul).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use super::aac::AacEncoder;
+use super::com::ComGuard;
+use super::timer::HiResTimer;
+use super::wasapi::{AudioSource, SourceKind};
+use crate::audio_mix::{index_to_ticks, ticks_to_index, MixBuf, RATE};
+use crate::clock::now_100ns;
+use crate::packet::Packet;
+
+/// Retard de finalisation : un paquet WASAPI arrivé jusqu'à 80 ms après son
+/// horodatage est encore mixé à sa place.
+const LATENCY_FRAMES: i64 = RATE * 80 / 1000;
+/// Maintien après relâchement de la touche Push-to-Talk (évite de couper la fin d'un mot).
+const PTT_RELEASE_TAIL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioTrackKind {
+    Main,
+    GameOnly,
+    MicOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioConfig {
+    pub system: bool,
+    pub microphone: bool,
+    pub bitrate: u32,
+    /// Ajoute les pistes séparées « jeu seul » et « micro seul » en plus du mixage.
+    pub separate_mic: bool,
+    /// ID WASAPI du périphérique de sortie (vide = défaut).
+    pub output_device: String,
+    /// ID WASAPI du microphone (vide = défaut).
+    pub mic_device: String,
+    /// Capture uniquement l'audio du jeu ciblé (`target_pid`, Windows 11).
+    pub game_audio_only: bool,
+    /// Touche Push-to-Talk pour le micro (vide = micro ouvert en continu).
+    pub mic_ptt_key: String,
+}
+
+/// Volumes en % (système, micro), modifiables à chaud.
+#[derive(Default)]
+pub struct Volumes {
+    pub system: AtomicU32,
+    pub mic: AtomicU32,
+    pub mic_gate: AtomicBool,
+}
+
+#[derive(Default)]
+pub struct AudioStats {
+    pub frames: AtomicU64,
+    pub reopen: AtomicU64,
+}
+
+pub struct AudioPipeline {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    pub stats: Arc<AudioStats>,
+    pub cfg: AudioConfig,
+    volumes: Arc<Volumes>,
+}
+
+impl AudioPipeline {
+    pub fn start<S>(
+        cfg: AudioConfig,
+        (system_vol, mic_vol, gate): (u32, u32, bool),
+        target_pid: Arc<AtomicU32>,
+        sink: S,
+    ) -> Result<Self>
+    where
+        S: FnMut(Packet, AudioTrackKind) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(AudioStats::default());
+        let volumes = Arc::new(Volumes {
+            system: AtomicU32::new(system_vol),
+            mic: AtomicU32::new(mic_vol),
+            mic_gate: AtomicBool::new(gate),
+        });
+        let (stop2, stats2, vol2, cfg2) = (stop.clone(), stats.clone(), volumes.clone(), cfg.clone());
+        let thread = std::thread::Builder::new().name("clipr-audio".into()).spawn(move || {
+            if let Err(e) = run(cfg2, &stop2, &stats2, &vol2, &target_pid, sink) {
+                tracing::error!("pipeline audio arrêté : {e:#}");
+            }
+        })?;
+        Ok(Self { stop, thread: Some(thread), stats, cfg, volumes })
+    }
+
+    /// Change les volumes sans interrompre la capture.
+    pub fn set_volumes(&self, system: u32, mic: u32, gate: bool) {
+        self.volumes.system.store(system, Ordering::Relaxed);
+        self.volumes.mic.store(mic, Ordering::Relaxed);
+        self.volumes.mic_gate.store(gate, Ordering::Relaxed);
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for AudioPipeline {
+    fn drop(&mut self) {
+        tracing::info!(
+            aac_frames = self.stats.frames.load(Ordering::Relaxed),
+            reopen = self.stats.reopen.load(Ordering::Relaxed),
+            "arrêt du pipeline audio"
+        );
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Slot {
+    kind: SourceKind,
+    source: Option<AudioSource>,
+    retry_at: Instant,
+    /// PID actuellement ouvert en process loopback (0 = loopback système complet).
+    active_pid: u32,
+}
+
+fn run<S: FnMut(Packet, AudioTrackKind)>(
+    cfg: AudioConfig,
+    stop: &AtomicBool,
+    stats: &AudioStats,
+    volumes: &Volumes,
+    target_pid: &AtomicU32,
+    mut sink: S,
+) -> Result<()> {
+    let _com = ComGuard::init_mta()?;
+    let mut enc = AacEncoder::new(cfg.bitrate)?;
+    let mut slots: Vec<Slot> = [(cfg.system, SourceKind::SystemLoopback), (cfg.microphone, SourceKind::Microphone)]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, kind)| Slot { kind, source: None, retry_at: Instant::now(), active_pid: 0 })
+        .collect();
+
+    let ptt_vk = super::ptt::parse_vk(&cfg.mic_ptt_key);
+    if let Some(vk) = ptt_vk {
+        tracing::info!(key = %cfg.mic_ptt_key, vk, "Push-to-Talk actif sur le micro");
+    }
+    let mut ptt_hold_until: Option<Instant> = None;
+
+    let timer = HiResTimer::new()?;
+    let mut mix = MixBuf::new(ticks_to_index(now_100ns()) - LATENCY_FRAMES);
+    // Pistes séparées (jeu seul + micro seul) uniquement quand les deux sources sont actives.
+    let split_tracks = cfg.separate_mic && cfg.system && cfg.microphone;
+    let mut game_track = if split_tracks {
+        Some((MixBuf::new(mix.start()), AacEncoder::new(cfg.bitrate)?))
+    } else {
+        None
+    };
+    let mut mic_track = if split_tracks {
+        Some((MixBuf::new(mix.start()), AacEncoder::new(cfg.bitrate)?))
+    } else {
+        None
+    };
+    let mut pcm: Vec<i16> = Vec::with_capacity(4096);
+    let mut out = Vec::new();
+    let mut logged_offset = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        timer.sleep_100ns(100_000); // 10 ms
+        let now_inst = Instant::now();
+        let mic_muted = match ptt_vk {
+            Some(vk) => {
+                if super::ptt::is_vk_down(vk) {
+                    ptt_hold_until = Some(now_inst + PTT_RELEASE_TAIL);
+                    false
+                } else {
+                    ptt_hold_until.is_none_or(|until| now_inst > until)
+                }
+            }
+            None => false,
+        };
+
+        let desired_pid = if cfg.game_audio_only { target_pid.load(Ordering::Relaxed) } else { 0 };
+        for slot in &mut slots {
+            if slot.kind == SourceKind::SystemLoopback && cfg.game_audio_only && slot.active_pid != desired_pid {
+                slot.source = None;
+                slot.retry_at = now_inst;
+            }
+            if slot.source.is_none() && now_inst >= slot.retry_at {
+                let opened = match slot.kind {
+                    SourceKind::SystemLoopback if cfg.game_audio_only && desired_pid != 0 => {
+                        match AudioSource::open_process_loopback(desired_pid) {
+                            Ok(s) => {
+                                slot.active_pid = desired_pid;
+                                Ok(s)
+                            }
+                            Err(e) => {
+                                tracing::warn!(pid = desired_pid, "process loopback indisponible ({e:#}), repli sur loopback système");
+                                slot.active_pid = desired_pid;
+                                AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device)
+                            }
+                        }
+                    }
+                    SourceKind::SystemLoopback => {
+                        slot.active_pid = 0;
+                        AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device)
+                    }
+                    SourceKind::Microphone => AudioSource::open(SourceKind::Microphone, &cfg.mic_device),
+                };
+                match opened {
+                    Ok(s) => slot.source = Some(s),
+                    Err(e) => {
+                        tracing::warn!("source audio {:?} indisponible : {e:#}", slot.kind);
+                        slot.retry_at = now_inst + Duration::from_secs(2);
+                    }
+                }
+            }
+            if let Some(src) = slot.source.as_mut() {
+                let (vol, gate, muted) = match slot.kind {
+                    SourceKind::SystemLoopback => (volumes.system.load(Ordering::Relaxed), false, false),
+                    SourceKind::Microphone => (
+                        volumes.mic.load(Ordering::Relaxed),
+                        volumes.mic_gate.load(Ordering::Relaxed),
+                        mic_muted,
+                    ),
+                };
+                let also = match slot.kind {
+                    SourceKind::SystemLoopback => game_track.as_mut().map(|(m, _)| m),
+                    SourceKind::Microphone => mic_track.as_mut().map(|(m, _)| m),
+                };
+                if let Err(e) = src.read_into(&mut mix, also, vol, gate, muted) {
+                    tracing::warn!("source audio {:?} perdue : {e:#}", slot.kind);
+                    slot.source = None;
+                    slot.retry_at = now_inst + Duration::from_millis(500);
+                    stats.reopen.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let start = mix.start();
+        let upto = ticks_to_index(now_100ns()) - LATENCY_FRAMES;
+        pcm.clear();
+        mix.take_until(upto, &mut pcm);
+        enc.encode(&pcm, index_to_ticks(start), &mut out)?;
+        for f in out.drain(..) {
+            if !logged_offset {
+                tracing::debug!(first_in = index_to_ticks(start), first_out = f.pts, "horodatage AAC");
+                logged_offset = true;
+            }
+            stats.frames.fetch_add(1, Ordering::Relaxed);
+            sink(Packet { data: f.data, pts: f.pts, duration: f.duration, key: true }, AudioTrackKind::Main);
+        }
+        if let Some((gmix, genc)) = game_track.as_mut() {
+            let start = gmix.start();
+            pcm.clear();
+            gmix.take_until(upto, &mut pcm);
+            genc.encode(&pcm, index_to_ticks(start), &mut out)?;
+            for f in out.drain(..) {
+                sink(Packet { data: f.data, pts: f.pts, duration: f.duration, key: true }, AudioTrackKind::GameOnly);
+            }
+        }
+        if let Some((mmix, menc)) = mic_track.as_mut() {
+            let start = mmix.start();
+            pcm.clear();
+            mmix.take_until(upto, &mut pcm);
+            menc.encode(&pcm, index_to_ticks(start), &mut out)?;
+            for f in out.drain(..) {
+                sink(Packet { data: f.data, pts: f.pts, duration: f.duration, key: true }, AudioTrackKind::MicOnly);
+            }
+        }
+    }
+    tracing::info!(thread_cpu_ms = super::thread_cpu_ms(), "thread audio terminé");
+    Ok(())
+}
