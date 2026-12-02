@@ -24,7 +24,29 @@ use crate::audio_mix::{ticks_to_index, MixBuf, SourceClock, CHANNELS, RATE};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     SystemLoopback,
+    /// Périphérique de communication par défaut (ex. « JBL Quantum610 Wireless Chat »,
+    /// SteelSeries Chat, Astro Voice…), capturé en plus lorsqu'il diffère de `eConsole`.
+    CommunicationsLoopback,
     Microphone,
+}
+
+impl SourceKind {
+    pub fn is_loopback(self) -> bool {
+        matches!(self, Self::SystemLoopback | Self::CommunicationsLoopback)
+    }
+}
+
+/// ID du périphérique par défaut Windows (`capture`: micro, `communications`: rôle `eCommunications`).
+pub fn default_device_id(capture: bool, communications: bool) -> Option<String> {
+    // SAFETY: appel COM lecture seule sur thread MTA ; PWSTR libérée dans `device_id`.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let flow = if capture { eCapture } else { eRender };
+        let role = if communications { eCommunications } else { eConsole };
+        let dev = enumerator.GetDefaultAudioEndpoint(flow, role).ok()?;
+        device_id(&dev)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +88,7 @@ pub fn list_devices(capture: bool) -> Vec<AudioDevice> {
 
 pub struct AudioSource {
     pub kind: SourceKind,
+    pub device_id: String,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     clock: SourceClock,
@@ -77,35 +100,37 @@ pub struct AudioSource {
 }
 
 impl AudioSource {
-    /// Ouvre un endpoint WASAPI (`device_id` vide = périphérique par défaut).
-    pub fn open(kind: SourceKind, device_id: &str) -> Result<Self> {
+    /// Ouvre un endpoint WASAPI (`device_id` vide = périphérique par défaut du rôle).
+    pub fn open(kind: SourceKind, target_id: &str) -> Result<Self> {
         // SAFETY: appels COM séquentiels (thread MTA) ; `wfx` vit pendant Initialize.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("MMDeviceEnumerator")?;
-            let flow = if kind == SourceKind::SystemLoopback { eRender } else { eCapture };
-            let device = if !device_id.is_empty() {
-                match enumerator.GetDevice(&HSTRING::from(device_id)) {
+            let flow = if kind.is_loopback() { eRender } else { eCapture };
+            let role = if kind == SourceKind::CommunicationsLoopback { eCommunications } else { eConsole };
+            let device = if !target_id.is_empty() {
+                match enumerator.GetDevice(&HSTRING::from(target_id)) {
                     Ok(d) => d,
                     Err(e) => {
-                        tracing::warn!(?kind, device_id, "périphérique choisi introuvable ({e}), repli sur le défaut");
+                        tracing::warn!(?kind, target_id, "périphérique choisi introuvable ({e}), repli sur le défaut");
                         enumerator
-                            .GetDefaultAudioEndpoint(flow, eConsole)
+                            .GetDefaultAudioEndpoint(flow, role)
                             .with_context(|| format!("aucun périphérique par défaut pour {kind:?}"))?
                     }
                 }
             } else {
                 enumerator
-                    .GetDefaultAudioEndpoint(flow, eConsole)
+                    .GetDefaultAudioEndpoint(flow, role)
                     .with_context(|| format!("aucun périphérique par défaut pour {kind:?}"))?
             };
+            let actual_id = device_id(&device).unwrap_or_default();
             let name = device_name(&device);
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("IAudioClient")?;
             let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            if kind == SourceKind::SystemLoopback {
+            if kind.is_loopback() {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
-            Self::init_client(kind, client, flags, &name)
+            Self::init_client(kind, actual_id, client, flags, &name)
         }
     }
 
@@ -121,18 +146,32 @@ impl AudioSource {
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
         // SAFETY: client WASAPI activé sur thread MTA.
-        match unsafe { Self::init_client(SourceKind::SystemLoopback, client.clone(), flags, &label) } {
+        match unsafe { Self::init_client(SourceKind::SystemLoopback, String::new(), client.clone(), flags, &label) } {
             Ok(src) => Ok(src),
             Err(_) => {
                 // Repli sans AUTOCONVERTPCM si le driver loopback n'accepte que LOOPBACK pur.
                 // SAFETY: réessai avec un nouveau client activé proprement.
                 let client2 = activate_process_loopback_client(pid)?;
-                unsafe { Self::init_client(SourceKind::SystemLoopback, client2, AUDCLNT_STREAMFLAGS_LOOPBACK, &label) }
+                unsafe {
+                    Self::init_client(
+                        SourceKind::SystemLoopback,
+                        String::new(),
+                        client2,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        &label,
+                    )
+                }
             }
         }
     }
 
-    unsafe fn init_client(kind: SourceKind, client: IAudioClient, flags: u32, name: &str) -> Result<Self> {
+    unsafe fn init_client(
+        kind: SourceKind,
+        device_id: String,
+        client: IAudioClient,
+        flags: u32,
+        name: &str,
+    ) -> Result<Self> {
         let block = (CHANNELS * 2) as u16;
         let wfx = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -151,7 +190,16 @@ impl AudioSource {
         client.Start().context("IAudioClient::Start")?;
         let latency = client.GetStreamLatency().unwrap_or(0);
         tracing::info!(?kind, %name, latency_ms = latency as f64 / 1e4, "capture audio démarrée");
-        Ok(Self { kind, client, capture, clock: SourceClock::new(), max_lead: None, gate: None, scratch: Vec::new() })
+        Ok(Self {
+            kind,
+            device_id,
+            client,
+            capture,
+            clock: SourceClock::new(),
+            max_lead: None,
+            gate: None,
+            scratch: Vec::new(),
+        })
     }
 
     /// Lit tous les paquets disponibles et les place dans le mixeur.

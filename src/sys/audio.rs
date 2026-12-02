@@ -16,7 +16,7 @@ use anyhow::Result;
 use super::aac::AacEncoder;
 use super::com::ComGuard;
 use super::timer::HiResTimer;
-use super::wasapi::{AudioSource, SourceKind};
+use super::wasapi::{default_device_id, AudioSource, SourceKind};
 use crate::audio_mix::{index_to_ticks, ticks_to_index, MixBuf, RATE};
 use crate::clock::now_100ns;
 use crate::packet::Packet;
@@ -143,11 +143,19 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
 ) -> Result<()> {
     let _com = ComGuard::init_mta()?;
     let mut enc = AacEncoder::new(cfg.bitrate)?;
-    let mut slots: Vec<Slot> = [(cfg.system, SourceKind::SystemLoopback), (cfg.microphone, SourceKind::Microphone)]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, kind)| Slot { kind, source: None, retry_at: Instant::now(), active_pid: 0 })
-        .collect();
+    // En mode sortie Windows par défaut (hors process loopback), on ajoute un
+    // slot `CommunicationsLoopback` pour les casques double-canal (JBL Game/Chat,
+    // SteelSeries, Astro…) : actif uniquement si eCommunications != eConsole.
+    let auto_comm = cfg.system && !cfg.game_audio_only && cfg.output_device.is_empty();
+    let mut slots: Vec<Slot> = [
+        (cfg.system, SourceKind::SystemLoopback),
+        (auto_comm, SourceKind::CommunicationsLoopback),
+        (cfg.microphone, SourceKind::Microphone),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, kind)| Slot { kind, source: None, retry_at: Instant::now(), active_pid: 0 })
+    .collect();
 
     let ptt_vk = super::ptt::parse_vk(&cfg.mic_ptt_key);
     if let Some(vk) = ptt_vk {
@@ -172,10 +180,27 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
     let mut pcm: Vec<i16> = Vec::with_capacity(4096);
     let mut out = Vec::new();
     let mut logged_offset = false;
+    let mut next_default_check = Instant::now();
+    let mut cur_console_id: Option<String> = None;
+    let mut cur_comm_id: Option<String> = None;
+    let mut cur_mic_id: Option<String> = None;
 
     while !stop.load(Ordering::Relaxed) {
         timer.sleep_100ns(100_000); // 10 ms
         let now_inst = Instant::now();
+        if now_inst >= next_default_check {
+            next_default_check = now_inst + Duration::from_secs(1);
+            if cfg.system && cfg.output_device.is_empty() {
+                cur_console_id = default_device_id(false, false);
+                if auto_comm {
+                    let comm = default_device_id(false, true);
+                    cur_comm_id = comm.filter(|id| cur_console_id.as_deref() != Some(id.as_str()));
+                }
+            }
+            if cfg.microphone && cfg.mic_device.is_empty() {
+                cur_mic_id = default_device_id(true, false);
+            }
+        }
         let mic_muted = match ptt_vk {
             Some(vk) => {
                 if super::ptt::is_vk_down(vk) {
@@ -190,9 +215,51 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
 
         let desired_pid = if cfg.game_audio_only { target_pid.load(Ordering::Relaxed) } else { 0 };
         for slot in &mut slots {
-            if slot.kind == SourceKind::SystemLoopback && cfg.game_audio_only && slot.active_pid != desired_pid {
-                slot.source = None;
-                slot.retry_at = now_inst;
+            match slot.kind {
+                SourceKind::SystemLoopback => {
+                    if cfg.game_audio_only && slot.active_pid != desired_pid {
+                        slot.source = None;
+                        slot.retry_at = now_inst;
+                    } else if !cfg.game_audio_only && cfg.output_device.is_empty() {
+                        if let (Some(src), Some(want)) = (slot.source.as_ref(), cur_console_id.as_deref()) {
+                            if !src.device_id.is_empty() && src.device_id != want {
+                                tracing::info!("sortie audio par défaut changée, réouverture");
+                                slot.source = None;
+                                slot.retry_at = now_inst;
+                                stats.reopen.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                SourceKind::CommunicationsLoopback => {
+                    // Ouvre uniquement si le périphérique de communication diffère de eConsole.
+                    match (slot.source.as_ref(), cur_comm_id.as_deref()) {
+                        (Some(_), None) => {
+                            slot.source = None;
+                            continue;
+                        }
+                        (None, None) => continue,
+                        (Some(src), Some(want)) if !src.device_id.is_empty() && src.device_id != want => {
+                            tracing::info!("sortie audio communication changée, réouverture");
+                            slot.source = None;
+                            slot.retry_at = now_inst;
+                            stats.reopen.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                }
+                SourceKind::Microphone => {
+                    if cfg.mic_device.is_empty() {
+                        if let (Some(src), Some(want)) = (slot.source.as_ref(), cur_mic_id.as_deref()) {
+                            if !src.device_id.is_empty() && src.device_id != want {
+                                tracing::info!("micro par défaut changé, réouverture");
+                                slot.source = None;
+                                slot.retry_at = now_inst;
+                                stats.reopen.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
             }
             if slot.source.is_none() && now_inst >= slot.retry_at {
                 let opened = match slot.kind {
@@ -213,6 +280,10 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                         slot.active_pid = 0;
                         AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device)
                     }
+                    SourceKind::CommunicationsLoopback => {
+                        let Some(id) = cur_comm_id.as_deref() else { continue };
+                        AudioSource::open(SourceKind::CommunicationsLoopback, id)
+                    }
                     SourceKind::Microphone => AudioSource::open(SourceKind::Microphone, &cfg.mic_device),
                 };
                 match opened {
@@ -225,7 +296,9 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
             }
             if let Some(src) = slot.source.as_mut() {
                 let (vol, gate, muted) = match slot.kind {
-                    SourceKind::SystemLoopback => (volumes.system.load(Ordering::Relaxed), false, false),
+                    SourceKind::SystemLoopback | SourceKind::CommunicationsLoopback => {
+                        (volumes.system.load(Ordering::Relaxed), false, false)
+                    }
                     SourceKind::Microphone => (
                         volumes.mic.load(Ordering::Relaxed),
                         volumes.mic_gate.load(Ordering::Relaxed),
@@ -233,7 +306,9 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                     ),
                 };
                 let also = match slot.kind {
-                    SourceKind::SystemLoopback => game_track.as_mut().map(|(m, _)| m),
+                    SourceKind::SystemLoopback | SourceKind::CommunicationsLoopback => {
+                        game_track.as_mut().map(|(m, _)| m)
+                    }
                     SourceKind::Microphone => mic_track.as_mut().map(|(m, _)| m),
                 };
                 if let Err(e) = src.read_into(&mut mix, also, vol, gate, muted) {
