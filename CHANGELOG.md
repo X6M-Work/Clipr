@@ -1,47 +1,39 @@
-# Journal des versions
+# Changelog
+
+## Unreleased
+
+### Added
+- **Hardware HEVC (H.265) & AV1 encoding**: selectable in **Settings → Recording → Video codec** with automatic GPU capability detection, full MP4 mux/demux (`hvc1`/`hvcC` and `av01`/`av1C`), lossless trim support, and automatic fallback to H.264.
+- **Per-game audio (Windows 11 Process Loopback)** & explicit **Output / Microphone device pickers** in **Settings → Audio** (with live **Refresh devices**).
+- **Push-to-Talk (PTT)** microphone gating supporting keyboard keys and mouse side buttons (`Mouse3`/`Mouse4`/`Mouse5`) with a 250 ms release tail.
+- **True Game / Mic audio separation**: saves synced `Clipr Audio` (main mix), `Clipr Game` (game-only), and `Clipr Micro` (mic-only) tracks, with a 1-click **Remove mic** button in the player and **Game only (no mic)** export option.
+- **Auto game detection & game window capture**: automatically starts/stops replay around fullscreen/borderless games (5 s Alt-Tab grace period) and optionally captures only the active game window (`CreateForWindow`).
+- **Automatic GPU HDR → SDR tone-mapping**: WGC `R16G16B16A16Float` capture + D3D11 `ID3D11VideoContext1` scRGB → BT.709 NV12 hardware tone-mapping + HDR-safe PNG screenshots.
+- **Discreet in-game toast overlay**: click-through, no-activate Win32 layered topmost notifications (*Clip saved*, *Screenshot saved*, *Microphone ON/muted*) with zero game hooking.
+- **Enhanced clip editor**: filmstrip preview + normalized audio waveform timeline, **Cut middle / multi-trim** lossless stitching (`X` shortcut), and **native animated GIF export** (median-cut 256-color palette + 4×4 Bayer dithering + LZW).
+- **One-click gallery compression**: hover pill (`⚡ 10 MB`) and context menu options directly on gallery cards with live progress & cancel banner.
+- **Link sharing (WinHTTP upload)**: 1-click upload from the player or gallery to **Litterbox**, **Catbox**, **Discord Webhook** (auto-compresses > 9.5 MB), or a **Custom HTTP POST** endpoint, copying the returned URL to the clipboard automatically.
+- **Redesigned UI**: Medal.tv-inspired layout with WinRust Plus monochrome dark theme, fully in English.
+
+### Fixed
+- Fixed `clipr-audio` `capacity overflow` panic when WASAPI loopback packets carried timestamps earlier than the mixer start during slow Bluetooth microphone initialization.
+- Fixed modifier hotkey capture (e.g. `Alt+F9`) terminating prematurely on modifier key press in `egui 0.37`.
 
 ## 0.2.0
 
-### Nouveautés
-- **Captures d'écran** (Alt+F11) : PNG pleine résolution, prises dans le flux de
-  capture (aucun ralentissement), visionneuse intégrée (← / →, copier, favori).
-- **Compression** 10 / 25 / 50 / 100 Mo (Discord, mail…) par l'encodeur matériel,
-  annulable, jamais plus grosse que la source.
-- **Favoris ★** : protégés du nettoyage automatique, filtre dans la galerie ;
-  la marque suit les renommages (flux NTFS).
-- **Limite d'espace** : au-delà, les plus anciens clips partent à la Corbeille.
-- **Galerie** : sélection multiple (copier plusieurs fichiers d'un coup,
-  Corbeille), filtres par jeu, miniatures chargées à la demande.
-- **Son** : volume séparé système / micro, porte de bruit du micro, raccourci
-  pour activer/couper le micro, état du micro dans la barre latérale.
-- **Piste « micro seul »** optionnelle (2e piste audio pour le montage).
-- **Préréglages de qualité** (Économe / Équilibré / Haute qualité).
-- **Choix de l'écran** capturé ; détection du HDR (avertissement).
-- **Intégration Windows** : icône, informations de version, manifeste (DPI par
-  écran, chemins longs), raccourci du menu Démarrer, réparation automatique si
-  l'exécutable est déplacé.
-- **Alertes** : raccourci pris par une autre application (ex. overlay NVIDIA)
-  ou invalide ; son d'erreur si un clip n'a pas pu être enregistré.
-- `tools/package.ps1` : archive distribuable avec empreinte SHA-256.
+### Added
+- **Screenshots** (`Alt+F11`): full-resolution PNG capture from the active WGC stream with built-in image viewer.
+- **Compression** (`10` / `25` / `50` / `100 MB`) via hardware Media Foundation transcoding, cancellable, never larger than source.
+- **Favorites ★**: stored in NTFS alternate data streams (survives renames), protected from auto-cleanup.
+- **Storage quota**: automatically recycles oldest non-favorite Clipr clips when over limit.
+- **Gallery**: multi-selection (batch copy / Recycle Bin), per-game filter pills, lazy thumbnail loading & cache pruning.
+- **Audio controls**: independent system/mic volumes, microphone noise gate, mic toggle hotkey, optional separate mic track.
+- **Quality presets** (Light / Balanced / High quality), monitor selector, Windows Start Menu & autostart integration with automatic path repair, and portable packaging script (`tools/package.ps1`).
 
-### Corrections
-- Découpe des vidéos d'autres logiciels (images B) : durée fausse → réencodage
-  au débit de la source.
-- Lecture de MP4 corrompus : allocation de plusieurs Go possible → bornée.
-- Écran capturé débranché : image figée → redémarrage sur un autre écran.
-- Fichiers `.part` laissés par un échec d'écriture ou un arrêt brutal : supprimés.
-- Redémarrages en boucle si l'encodeur est indisponible : espacés jusqu'à 5 min.
-- Paramètres écrasant un changement de micro fait depuis l'icône.
-- Cache de miniatures jamais nettoyé.
-- Hauteur encodée supérieure à l'écran : image agrandie inutilement → jamais d'agrandissement.
-
-### Mesures
-- Enregistreur : 0,6-1,6 % CPU, ~40 Mo ; sauvegarde d'un clip de 30 s en < 100 ms.
-- Aucune fuite sur 2 h (mémoire hors buffer stable, handles et threads stables).
-- Synchro A/V : +3 à +22 ms (médiane 5 ms).
+### Fixed
+- External B-frame videos now fall back cleanly to GPU re-encoding during trim.
+- Bounded MP4 sample allocations against corrupted/truncated files.
+- Automatic pipeline recovery on monitor disconnect or GPU reset with exponential backoff.
 
 ## 0.1.0
-- Enregistreur de replay (WGC → H.264 QuickSync zéro copie, WASAPI → AAC),
-  muxer MP4 maison, raccourci global, icône de notification.
-- Interface séparée (egui) : galerie, lecteur avec découpe sans réencodage,
-  paramètres appliqués à chaud.
+- Initial replay recorder (zero-copy WGC → D3D11 → QuickSync H.264, WASAPI → AAC, custom faststart MP4 muxer), global hotkey, tray icon, and separate `egui` UI with lossless trim.

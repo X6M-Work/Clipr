@@ -2,7 +2,7 @@
 name = "clipr"
 version = "0.2.0"
 edition = "2021"
-description = "Enregistreur de clips de jeu ultra-léger (replay buffer) pour Windows"
+description = "Ultra-lightweight native Windows 11 game replay recorder and clip editor"
 publish = false
 
 [dependencies]

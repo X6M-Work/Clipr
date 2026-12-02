@@ -222,9 +222,9 @@ fn version_info() -> Vec<u8> {
         text("ProductName", "Clipr"),
         text("ProductVersion", &ver),
     ];
-    let table = node("040C04B0", &[], 0, true, &strings); // français, Unicode
+    let table = node("040904B0", &[], 0, true, &strings); // English (US), Unicode
     let sfi = node("StringFileInfo", &[], 0, true, &[table]);
-    let translation: Vec<u8> = [0x040Cu16, 0x04B0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let translation: Vec<u8> = [0x0409u16, 0x04B0].iter().flat_map(|v| v.to_le_bytes()).collect();
     let var = node("Translation", &translation, 4, false, &[]);
     let vfi = node("VarFileInfo", &[], 0, true, &[var]);
     node("VS_VERSION_INFO", &fixed, fixed.len() as u16, false, &[sfi, vfi])

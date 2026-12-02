@@ -1,7 +1,6 @@
-﻿# Construit une version distribuable : tests, compilation optimisée, puis
-# dist\Clipr-<version>.zip (clipr.exe + LISEZMOI.txt + NOUVEAUTES.md). Aucun installateur :
-# Clipr est portable (paramètres dans %APPDATA%\Clipr, rien d'autre sur disque).
-# Usage : powershell -ExecutionPolicy Bypass -File tools\package.ps1 [-SkipTests]
+﻿# Builds a portable release package: runs release tests, compiles an optimized binary,
+# and creates dist\Clipr-<version>.zip (clipr.exe + README.txt + CHANGELOG.md).
+# Usage: powershell -ExecutionPolicy Bypass -File tools\package.ps1 [-SkipTests]
 param([switch]$SkipTests)
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path "$PSScriptRoot\.."
@@ -10,38 +9,38 @@ try {
     $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
     if (-not $SkipTests) {
         cargo test --release --quiet
-        if ($LASTEXITCODE -ne 0) { throw "tests en échec" }
+        if ($LASTEXITCODE -ne 0) { throw "tests failed" }
     }
     cargo build --release --quiet
-    if ($LASTEXITCODE -ne 0) { throw "compilation en échec" }
+    if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
     $stage = Join-Path $root "dist\Clipr-$version"
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Force $stage | Out-Null
     Copy-Item target\release\clipr.exe $stage
-    Copy-Item CHANGELOG.md (Join-Path $stage "NOUVEAUTES.md")
+    Copy-Item CHANGELOG.md (Join-Path $stage "CHANGELOG.md")
     @"
-Clipr $version — enregistreur de clips de jeu pour Windows 10/11
+Clipr $version — lightweight native game replay recorder for Windows 11
 
-1. Placez clipr.exe où vous voulez (ex. dans Documents\Clipr) et lancez-le.
-2. Alt+F10 en jeu enregistre les 30 dernières secondes dans Vidéos\Clipr.
-   Alt+F11 : capture d'écran (PNG) au même endroit.
-   Si un raccourci est déjà pris (ex. overlay NVIDIA), changez-le dans Paramètres.
-3. Paramètres : démarrage avec Windows, menu Démarrer, raccourcis, qualité,
-   limite d'espace disque, micro (volume, coupure du bruit)…
+1. Place clipr.exe anywhere you like (e.g. Documents\Clipr) and run it.
+2. Press Alt+F10 in-game to save the last 30 seconds to Videos\Clipr.
+   Press Alt+F11 to save a full-resolution PNG screenshot.
+   If a hotkey is already taken (e.g. NVIDIA Overlay), change it in Settings.
+3. Open Settings to configure video codec (H.264/HEVC/AV1), audio devices,
+   game-only audio (Process Loopback), Push-to-Talk, auto-record, storage cap,
+   link sharing, Start Menu shortcut, and Windows autostart.
 
-Désinstaller : Paramètres > décocher « démarrage » et « menu Démarrer »,
-quitter Clipr (icône de notification > Quitter), supprimer clipr.exe et
-%APPDATA%\Clipr (configuration et journal).
+Uninstall: disable Autostart and Start Menu in Settings, quit Clipr from the
+system tray icon, then delete clipr.exe and %APPDATA%\Clipr.
 
-Aucune connexion réseau, aucun compte, aucune télémétrie.
-"@ | Set-Content -Encoding utf8 (Join-Path $stage "LISEZMOI.txt")
+Portable, local-first, zero telemetry, zero forced accounts.
+"@ | Set-Content -Encoding utf8 (Join-Path $stage "README.txt")
 
     $zip = Join-Path $root "dist\Clipr-$version.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
     Compress-Archive -Path "$stage\*" -DestinationPath $zip
     $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-    "{0}  ({1:N1} Mo)`nSHA-256 : {2}" -f $zip, ((Get-Item $zip).Length / 1MB), $hash
+    "{0}  ({1:N1} MB)`nSHA-256 : {2}" -f $zip, ((Get-Item $zip).Length / 1MB), $hash
 }
 finally {
     Pop-Location
