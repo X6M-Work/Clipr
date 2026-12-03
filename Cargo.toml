@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 bytemuck = "1.25.2"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 global-hotkey = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
