@@ -136,6 +136,18 @@ pub fn open_default(path: &Path) {
     }
 }
 
+/// Ouvre une URL http(s) dans le navigateur par défaut.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return;
+    }
+    let u: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: chaîne UTF-16 terminée par 0 valide pendant l'appel.
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Clipr");
 

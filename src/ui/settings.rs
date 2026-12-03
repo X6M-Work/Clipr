@@ -86,6 +86,8 @@ pub struct SettingsView {
     /// Applications ouvertes (pour le sélecteur multi-app audio).
     running_apps: Vec<String>,
     new_audio_app: String,
+    /// Connexion OAuth YouTube en cours (récepteur du refresh_token + flag d'annulation).
+    yt_auth: Option<(std::sync::mpsc::Receiver<anyhow::Result<String>>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 impl SettingsView {
@@ -105,6 +107,7 @@ impl SettingsView {
             mic_devices: crate::sys::wasapi::list_devices(true),
             running_apps: crate::sys::game::list_running_apps(),
             new_audio_app: String::new(),
+            yt_auth: None,
         }
     }
 
@@ -131,6 +134,27 @@ impl SettingsView {
     /// Renvoie vrai si la configuration a été enregistrée.
     pub fn ui(&mut self, ui: &mut egui::Ui, app_dir: &std::path::Path, toasts: &mut Toasts) -> bool {
         let mut saved = false;
+
+        if let Some((rx, _)) = &self.yt_auth {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            if let Ok(res) = rx.try_recv() {
+                self.yt_auth = None;
+                match res {
+                    Ok(refresh_token) => {
+                        self.draft.youtube_refresh_token = refresh_token;
+                        if let Err(e) = self.draft.save(&Config::path(app_dir)) {
+                            toasts.err(format!("Signed in, but failed to save config: {e:#}"));
+                        } else {
+                            self.saved = self.draft.clone();
+                            self.disk_mtime = std::fs::metadata(Config::path(app_dir)).and_then(|m| m.modified()).ok();
+                            saved = true;
+                            toasts.ok("Signed in to YouTube!");
+                        }
+                    }
+                    Err(e) => toasts.err(format!("YouTube sign-in failed: {e:#}")),
+                }
+            }
+        }
 
         // --- Header + Medal-style tabs
         ui.horizontal(|ui| {
@@ -692,6 +716,7 @@ impl SettingsView {
                     UploadProvider::Litterbox,
                     UploadProvider::Catbox,
                     UploadProvider::Discord,
+                    UploadProvider::Youtube,
                     UploadProvider::Custom,
                 ] {
                     if pill_choice(ui, self.draft.upload_provider == p, p.short_name()) {
@@ -740,6 +765,77 @@ impl SettingsView {
                     });
                     ui.label(
                         RichText::new("Sends clips directly to your Discord channel (auto-compresses MP4s > 9.5 MB) and copies the CDN link.")
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+                UploadProvider::Youtube => {
+                    row(ui, "Default privacy", |ui| {
+                        for (val, lbl) in [("unlisted", "Unlisted"), ("private", "Private"), ("public", "Public")] {
+                            if pill_choice(ui, self.draft.youtube_privacy == val, lbl) {
+                                self.draft.youtube_privacy = val.into();
+                            }
+                        }
+                    });
+                    row(ui, "OAuth Client ID", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.youtube_client_id)
+                                .hint_text("1234567890-xxxx.apps.googleusercontent.com")
+                                .desired_width(380.0),
+                        );
+                    });
+                    row(ui, "OAuth Client Secret", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.draft.youtube_client_secret)
+                                .password(true)
+                                .hint_text("GOCSPX-…")
+                                .desired_width(380.0),
+                        );
+                    });
+                    row(ui, "YouTube account", |ui| {
+                        let signed_in = !self.draft.youtube_refresh_token.trim().is_empty();
+                        if let Some((_, cancel)) = &self.yt_auth {
+                            ui.spinner();
+                            ui.label(RichText::new("Waiting for Google sign-in in browser…").color(TEXT));
+                            if ui.button("Cancel").clicked() {
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        } else if signed_in {
+                            ui.label(RichText::new("● Connected").color(OK).strong());
+                            ui.add_space(6.0);
+                            if ui.button("Sign out").clicked() {
+                                self.draft.youtube_refresh_token.clear();
+                                toasts.ok("Disconnected from YouTube (click Save to persist)");
+                            }
+                        } else {
+                            let can_sign_in = !self.draft.youtube_client_id.trim().is_empty()
+                                && !self.draft.youtube_client_secret.trim().is_empty();
+                            let btn = egui::Button::new(RichText::new("Sign in with Google").color(Color32::BLACK).strong())
+                                .fill(ACCENT);
+                            if ui.add_enabled(can_sign_in, btn).clicked() {
+                                let cid = self.draft.youtube_client_id.clone();
+                                let csec = self.draft.youtube_client_secret.clone();
+                                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                let c2 = cancel.clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                if std::thread::Builder::new()
+                                    .name("clipr-yt-oauth".into())
+                                    .spawn(move || {
+                                        let r = crate::sys::upload::youtube_sign_in(&cid, &csec, &c2);
+                                        let _ = tx.send(r);
+                                    })
+                                    .is_ok()
+                                {
+                                    self.yt_auth = Some((rx, cancel));
+                                }
+                            }
+                        }
+                        if ui.button("Google Cloud Console ↗").clicked() {
+                            crate::sys::shell::open_url("https://console.cloud.google.com/apis/credentials");
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Uses YouTube Data API v3 (Desktop OAuth client). Enable 'YouTube Data API v3' in Google Cloud, create an OAuth Desktop App credential, paste the ID & Secret above, and click Sign in. Uploaded videos copy a https://youtu.be/… link.")
                             .small()
                             .color(MUTED),
                     );

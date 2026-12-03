@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- **Direct YouTube upload**: native OAuth 2.0 loopback sign-in + YouTube Data API v3 Resumable Upload (streaming in 64 KB chunks with progress & cancel, configurable `Unlisted` / `Private` / `Public` privacy, automatic `https://youtu.be/…` clipboard copy).
 - **120 fps capture**: selectable alongside 30 and 60 fps in **Settings → Recording**.
 - **Multi-app audio selection**: when **Game audio only** is enabled, pick additional apps (such as `Discord.exe`) from running windows or by executable name so they are mixed alongside the foreground game via Windows 11 WASAPI Process Loopback while keeping Spotify/browsers excluded.
 - **Full Session Recording**: continuous recording straight to disk with no RAM buffer limit (2-pass disk-spooled faststart MP4 muxing using <10 MB RAM), controllable via the sidebar dock, system tray, or a configurable global hotkey (`record_hotkey`).

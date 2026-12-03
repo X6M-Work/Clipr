@@ -6,12 +6,16 @@
 //! - **Litterbox** (temporaire 1h/12h/24h/72h, sans compte, jusqu'à 1 Go)
 //! - **Catbox** (permanent, sans compte, jusqu'à 200 Mo)
 //! - **Discord Webhook** (compresse automatiquement sous 9,5 Mo si besoin)
+//! - **YouTube** (OAuth 2.0 boucle locale + YouTube Data API v3 Resumable Upload)
 //! - **Custom** (endpoint HTTP POST multipart renvoyant une URL en texte ou JSON)
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -27,6 +31,10 @@ pub struct UploadConfig {
     pub expiry: String,
     pub url: String,
     pub userhash: String,
+    pub youtube_client_id: String,
+    pub youtube_client_secret: String,
+    pub youtube_refresh_token: String,
+    pub youtube_privacy: String,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +48,10 @@ pub struct UploadResult {
 /// Envoie `path` vers le fournisseur configuré, avec suivi d'avancement (0..1)
 /// et annulation (`progress` renvoie `false`).
 pub fn upload(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -> Result<UploadResult> {
+    if cfg.provider == UploadProvider::Youtube {
+        return upload_youtube(path, cfg, progress);
+    }
+
     let mut temp_file: Option<std::path::PathBuf> = None;
     let mut effective_path = path.to_path_buf();
     let mut progress_offset = 0.0f32;
@@ -100,6 +112,7 @@ pub fn upload(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -
                 ("https://catbox.moe/user/api.php", f, "fileToUpload")
             }
             UploadProvider::Discord => (cfg.url.trim(), Vec::new(), "files[0]"),
+            UploadProvider::Youtube => unreachable!("handled above"),
             UploadProvider::Custom => {
                 let u = cfg.url.trim();
                 anyhow::ensure!(
@@ -357,6 +370,537 @@ fn post_multipart(
     }
 }
 
+// ---------------------------------------------------------------------------
+// YouTube OAuth 2.0 (boucle locale Desktop) + Resumable Upload API v3
+// ---------------------------------------------------------------------------
+
+const YT_SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
+const YT_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const YT_UPLOAD_URL: &str = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status";
+
+/// Lance la connexion Google OAuth 2.0 via un serveur temporaire `127.0.0.1`
+/// (flux officiel Desktop / Installed App) et renvoie le `refresh_token`.
+pub fn youtube_sign_in(client_id: &str, client_secret: &str, cancel: &AtomicBool) -> Result<String> {
+    let cid = client_id.trim();
+    let csec = client_secret.trim();
+    anyhow::ensure!(
+        !cid.is_empty() && !csec.is_empty(),
+        "Enter your Google OAuth Desktop Client ID and Client Secret first"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").context("binding local OAuth callback port")?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let redirect_uri = format!("http://127.0.0.1:{port}");
+    let state = format!(
+        "{:016x}",
+        (crate::clock::now_100ns() as u64) ^ (std::process::id() as u64).rotate_left(17)
+    );
+
+    let auth_url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}",
+        percent_encode(cid),
+        percent_encode(&redirect_uri),
+        percent_encode(YT_SCOPE),
+        percent_encode(&state),
+    );
+    super::shell::open_url(&auth_url);
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut stream = loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("YouTube sign-in cancelled");
+        }
+        if Instant::now() >= deadline {
+            bail!("YouTube sign-in timed out (3 min)");
+        }
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e).context("accepting OAuth callback"),
+        }
+    };
+
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 8192];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let cb = parse_oauth_callback(&req_str);
+
+    let (ok_html, code) = match cb {
+        Ok((c, st)) if st == state => (
+            "<h2>Signed in to YouTube!</h2><p>You can close this tab and return to Clipr.</p>".to_string(),
+            Ok(c),
+        ),
+        Ok(_) => (
+            "<h2>Sign-in failed</h2><p>OAuth state mismatch. Please try again in Clipr.</p>".to_string(),
+            Err(anyhow::anyhow!("OAuth state mismatch")),
+        ),
+        Err(e) => (
+            format!("<h2>Sign-in failed</h2><p>{e}</p>"),
+            Err(e),
+        ),
+    };
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Clipr — YouTube</title>\
+         <style>body{{font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}}</style>\
+         </head><body><div>{ok_html}</div></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    drop(stream);
+
+    let code = code?;
+    let form = format!(
+        "code={}&client_id={}&client_secret={}&redirect_uri={}&grant_type=authorization_code",
+        percent_encode(&code),
+        percent_encode(cid),
+        percent_encode(csec),
+        percent_encode(&redirect_uri),
+    );
+    let (body, _) = winhttp_send_bytes(
+        "POST",
+        YT_TOKEN_URL,
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        form.as_bytes(),
+    )?;
+    let refresh = extract_json_string(&body, "refresh_token")
+        .context("Google did not return a refresh_token (try removing Clipr from your Google Account permissions and signing in again)")?;
+    Ok(refresh)
+}
+
+fn youtube_refresh_access_token(client_id: &str, client_secret: &str, refresh_token: &str) -> Result<String> {
+    let form = format!(
+        "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
+        percent_encode(client_id.trim()),
+        percent_encode(client_secret.trim()),
+        percent_encode(refresh_token.trim()),
+    );
+    let (body, _) = winhttp_send_bytes(
+        "POST",
+        YT_TOKEN_URL,
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        form.as_bytes(),
+    )
+    .context("refreshing YouTube access token")?;
+    extract_json_string(&body, "access_token").context("missing access_token in OAuth response")
+}
+
+fn upload_youtube(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -> Result<UploadResult> {
+    let is_video = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("mkv"));
+    anyhow::ensure!(is_video, "YouTube only accepts video files (MP4)");
+    anyhow::ensure!(
+        !cfg.youtube_client_id.trim().is_empty() && !cfg.youtube_client_secret.trim().is_empty(),
+        "Set your YouTube OAuth Client ID & Secret in Settings → Storage & Share"
+    );
+    anyhow::ensure!(
+        !cfg.youtube_refresh_token.trim().is_empty(),
+        "Sign in to YouTube first in Settings → Storage & Share"
+    );
+
+    if !progress(0.01) {
+        bail!("upload cancelled");
+    }
+    let access_token = youtube_refresh_access_token(
+        &cfg.youtube_client_id,
+        &cfg.youtube_client_secret,
+        &cfg.youtube_refresh_token,
+    )?;
+    if !progress(0.04) {
+        bail!("upload cancelled");
+    }
+
+    let file_len = std::fs::metadata(path).context("reading video file")?.len();
+    let title = youtube_title_from_path(path);
+    let privacy = match cfg.youtube_privacy.as_str() {
+        "public" | "private" | "unlisted" => cfg.youtube_privacy.as_str(),
+        _ => "unlisted",
+    };
+    let meta_json = format!(
+        "{{\"snippet\":{{\"title\":\"{}\",\"description\":\"Recorded with Clipr\",\"categoryId\":\"20\"}},\"status\":{{\"privacyStatus\":\"{}\"}}}}",
+        json_escape(&title),
+        privacy,
+    );
+    let auth_header = format!("Bearer {access_token}");
+    let len_str = file_len.to_string();
+    let (_, location) = winhttp_send_bytes(
+        "POST",
+        YT_UPLOAD_URL,
+        &[
+            ("Authorization", auth_header.as_str()),
+            ("Content-Type", "application/json; charset=UTF-8"),
+            ("X-Upload-Content-Length", len_str.as_str()),
+            ("X-Upload-Content-Type", "video/mp4"),
+        ],
+        meta_json.as_bytes(),
+    )
+    .context("initiating YouTube resumable upload")?;
+
+    let upload_url = location.context("YouTube did not return an upload Location header")?;
+    let body = put_file_resumable(&upload_url, &auth_header, path, file_len, &|f| {
+        progress((0.05 + f * 0.95).clamp(0.05, 1.0))
+    })?;
+
+    let video_id = extract_json_string(&body, "id").context("YouTube upload succeeded but returned no video ID")?;
+    let url = format!("https://youtu.be/{video_id}");
+    let summary = format!("Uploaded to YouTube ({privacy}) — link copied");
+    Ok(UploadResult { url: Some(url), summary })
+}
+
+/// Requête HTTP courte (POST JSON ou form-urlencoded) via WinHTTP.
+/// Renvoie `(corps, en-tête Location éventuel)`.
+fn winhttp_send_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(String, Option<String>)> {
+    let parsed = parse_url(url)?;
+    // SAFETY: séquence WinHTTP standard, handles libérés par `WinHttpHandle::drop`.
+    unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            w!("Clipr/0.2"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        anyhow::ensure!(!session.0.is_null(), "WinHttpOpen failed");
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 60_000, 60_000);
+
+        let host_w = HSTRING::from(&parsed.host);
+        let conn = WinHttpHandle(WinHttpConnect(session.0, &host_w, parsed.port, 0));
+        anyhow::ensure!(!conn.0.is_null(), "WinHttpConnect failed");
+
+        let method_w = HSTRING::from(method);
+        let path_w = HSTRING::from(&parsed.path);
+        let flags = if parsed.https { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = WinHttpHandle(WinHttpOpenRequest(
+            conn.0,
+            &method_w,
+            &path_w,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        ));
+        anyhow::ensure!(!req.0.is_null(), "WinHttpOpenRequest failed");
+
+        for (k, v) in headers {
+            let line: Vec<u16> = format!("{k}: {v}\r\n").encode_utf16().collect();
+            WinHttpAddRequestHeaders(req.0, &line, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)
+                .context("WinHttpAddRequestHeaders")?;
+        }
+
+        let opt_ptr = if body.is_empty() { None } else { Some(body.as_ptr() as *const c_void) };
+        WinHttpSendRequest(req.0, None, opt_ptr, body.len() as u32, body.len() as u32, 0)
+            .context("WinHttpSendRequest")?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).context("WinHttpReceiveResponse")?;
+
+        let mut status = 0u32;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .context("WinHttpQueryHeaders")?;
+
+        // Lire l'en-tête Location si présent (URL de session resumable YouTube).
+        let mut loc_buf = [0u16; 2048];
+        let mut loc_bytes = (loc_buf.len() * 2) as u32;
+        let location = if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr() as *mut c_void),
+            &mut loc_bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            let chars = (loc_bytes as usize) / 2;
+            let s = String::from_utf16_lossy(&loc_buf[..chars]).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        };
+
+        let mut resp = Vec::new();
+        loop {
+            let mut avail = 0u32;
+            WinHttpQueryDataAvailable(req.0, &mut avail).context("WinHttpQueryDataAvailable")?;
+            if avail == 0 {
+                break;
+            }
+            let start = resp.len();
+            resp.resize(start + avail as usize, 0);
+            let mut read = 0u32;
+            WinHttpReadData(req.0, resp[start..].as_mut_ptr() as *mut c_void, avail, &mut read)
+                .context("WinHttpReadData")?;
+            resp.truncate(start + read as usize);
+        }
+        let resp_body = String::from_utf8_lossy(&resp).into_owned();
+        if !(200..300).contains(&status) {
+            let snippet: String = resp_body.trim().chars().take(200).collect();
+            bail!("HTTP {status}: {snippet}");
+        }
+        Ok((resp_body, location))
+    }
+}
+
+/// Envoie un fichier vidéo en streaming (PUT 64 Ko) sur une URL de session resumable YouTube.
+fn put_file_resumable(
+    url: &str,
+    auth_header: &str,
+    file_path: &Path,
+    file_len: u64,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<String> {
+    let parsed = parse_url(url)?;
+    let mut file = File::open(file_path).with_context(|| format!("opening {}", file_path.display()))?;
+    // SAFETY: séquence WinHTTP standard, handles libérés par `WinHttpHandle::drop`.
+    unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            w!("Clipr/0.2"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        anyhow::ensure!(!session.0.is_null(), "WinHttpOpen failed");
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 120_000, 120_000);
+
+        let host_w = HSTRING::from(&parsed.host);
+        let conn = WinHttpHandle(WinHttpConnect(session.0, &host_w, parsed.port, 0));
+        anyhow::ensure!(!conn.0.is_null(), "WinHttpConnect failed");
+
+        let path_w = HSTRING::from(&parsed.path);
+        let flags = if parsed.https { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = WinHttpHandle(WinHttpOpenRequest(
+            conn.0,
+            w!("PUT"),
+            &path_w,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        ));
+        anyhow::ensure!(!req.0.is_null(), "WinHttpOpenRequest failed");
+
+        for (k, v) in [
+            ("Authorization", auth_header),
+            ("Content-Type", "video/mp4"),
+            ("Content-Length", &file_len.to_string()),
+        ] {
+            let line: Vec<u16> = format!("{k}: {v}\r\n").encode_utf16().collect();
+            WinHttpAddRequestHeaders(req.0, &line, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)
+                .context("WinHttpAddRequestHeaders")?;
+        }
+
+        let total_hdr = if file_len <= u32::MAX as u64 {
+            file_len as u32
+        } else {
+            WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
+        };
+        WinHttpSendRequest(req.0, None, None, 0, total_hdr, 0).context("WinHttpSendRequest")?;
+
+        let mut sent = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut chunk).context("reading video file")?;
+            if n == 0 {
+                break;
+            }
+            let mut off = 0;
+            while off < n {
+                let mut written = 0u32;
+                WinHttpWriteData(
+                    req.0,
+                    Some(chunk[off..n].as_ptr() as *const c_void),
+                    (n - off) as u32,
+                    &mut written,
+                )
+                .context("WinHttpWriteData")?;
+                off += written as usize;
+            }
+            sent += n as u64;
+            let frac = if file_len > 0 { sent as f32 / file_len as f32 } else { 1.0 };
+            if !progress(frac.clamp(0.0, 0.98)) {
+                bail!("upload cancelled");
+            }
+        }
+
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut()).context("WinHttpReceiveResponse")?;
+        let mut status = 0u32;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .context("WinHttpQueryHeaders")?;
+
+        let mut resp = Vec::new();
+        loop {
+            let mut avail = 0u32;
+            WinHttpQueryDataAvailable(req.0, &mut avail).context("WinHttpQueryDataAvailable")?;
+            if avail == 0 {
+                break;
+            }
+            let start = resp.len();
+            resp.resize(start + avail as usize, 0);
+            let mut read = 0u32;
+            WinHttpReadData(req.0, resp[start..].as_mut_ptr() as *mut c_void, avail, &mut read)
+                .context("WinHttpReadData")?;
+            resp.truncate(start + read as usize);
+        }
+        let body = String::from_utf8_lossy(&resp).into_owned();
+        if !(200..300).contains(&status) {
+            let snippet: String = body.trim().chars().take(200).collect();
+            bail!("HTTP {status}: {snippet}");
+        }
+        let _ = progress(1.0);
+        Ok(body)
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Extrait la valeur d'une clé JSON chaîne `"key": "value"` (gère `\"` et `\/`).
+fn extract_json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut rest = body;
+    while let Some(pos) = rest.find(&needle) {
+        let after_key = &rest[pos + needle.len()..];
+        let trimmed = after_key.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if let Some(quoted) = val.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = quoted.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next()? {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            'r' => out.push('\r'),
+                            't' => out.push('\t'),
+                            other => out.push(other),
+                        }
+                    } else if c == '"' {
+                        return Some(out);
+                    } else {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        rest = after_key;
+    }
+    None
+}
+
+fn youtube_title_from_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Clipr Clip".into());
+    let cleaned = stem.replace('_', " ").trim().to_string();
+    let title: String = cleaned.chars().take(100).collect();
+    if title.is_empty() { "Clipr Clip".into() } else { title }
+}
+
+/// Parse `GET /?code=...&state=... HTTP/1.1` reçu par le serveur de boucle locale.
+fn parse_oauth_callback(request: &str) -> Result<(String, String)> {
+    let line = request.lines().next().unwrap_or("");
+    let target = line.split_whitespace().nth(1).unwrap_or("");
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "code" => code = Some(percent_decode(v)),
+                "state" => state = Some(percent_decode(v)),
+                "error" => error = Some(percent_decode(v)),
+                _ => {}
+            }
+        }
+    }
+    if let Some(err) = error {
+        bail!("Google OAuth denied: {err}");
+    }
+    let code = code.filter(|s| !s.is_empty()).context("missing OAuth authorization code")?;
+    let state = state.unwrap_or_default();
+    Ok((code, state))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +952,28 @@ mod tests {
         assert!(s.contains("--BOUND\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n"));
         assert!(s.contains("name=\"fileToUpload\"; filename=\"clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"));
         assert_eq!(suf, b"\r\n--BOUND--\r\n");
+    }
+
+    #[test]
+    fn parses_oauth_callback_and_json_fields() {
+        let req = "GET /?state=abc123&code=4%2F0AQlEd8_test%2Bcode HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        let (code, state) = parse_oauth_callback(req).unwrap();
+        assert_eq!(code, "4/0AQlEd8_test+code");
+        assert_eq!(state, "abc123");
+
+        let denied = "GET /?error=access_denied HTTP/1.1\r\n\r\n";
+        assert!(parse_oauth_callback(denied).is_err());
+
+        let token_json = r#"{"access_token": "ya29.abc", "refresh_token": "1//03xyz", "expires_in": 3599}"#;
+        assert_eq!(extract_json_string(token_json, "access_token").as_deref(), Some("ya29.abc"));
+        assert_eq!(extract_json_string(token_json, "refresh_token").as_deref(), Some("1//03xyz"));
+
+        let yt_json = r#"{"kind":"youtube#video","id":"dQw4w9WgXcQ"}"#;
+        assert_eq!(extract_json_string(yt_json, "id").as_deref(), Some("dQw4w9WgXcQ"));
+
+        assert_eq!(
+            youtube_title_from_path(Path::new("C:\\Videos\\Valorant_2026-12-03_21-00-00.mp4")),
+            "Valorant 2026-12-03 21-00-00"
+        );
     }
 }

@@ -206,6 +206,10 @@ impl ClipApp {
             expiry: c.upload_expiry.clone(),
             url: c.upload_url.clone(),
             userhash: c.upload_userhash.clone(),
+            youtube_client_id: c.youtube_client_id.clone(),
+            youtube_client_secret: c.youtube_client_secret.clone(),
+            youtube_refresh_token: c.youtube_refresh_token.clone(),
+            youtube_privacy: c.youtube_privacy.clone(),
         }
     }
 

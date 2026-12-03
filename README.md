@@ -25,7 +25,7 @@ Keeps the last **N** seconds of gameplay continuously in RAM using zero-copy GPU
   - **Frame-by-frame stepping (`,` / `.`) & Save frame as PNG** (full native resolution, saved and copied to clipboard)
   - **Speed / Slow-motion (`0.25×`–`2×`)**, **independent Game / Mic volume sliders**, and **text / watermark overlay** with live canvas preview and GPU-accelerated export
   - **Native animated GIF export** (median-cut 256-color palette + 4×4 Bayer dithering + LZW, zero external tools)
-  - **One-click link upload** via native WinHTTP (**Litterbox**, **Catbox**, **Discord Webhook** with auto < 9.5 MB compression, or **Custom HTTP POST**) with automatic clipboard link copy
+  - **One-click link upload** via native WinHTTP (**Litterbox**, **Catbox**, **Discord Webhook** with auto < 9.5 MB compression, **YouTube** via OAuth 2.0 + Resumable Upload API v3, or **Custom HTTP POST**) with automatic clipboard link copy
 
 ## Build & Usage
 
@@ -89,10 +89,12 @@ All settings can be edited live in the **Settings** tab (hot-reloaded without re
 | `sound_on_save` | `true` | Confirmation beep on save/toggle |
 | `name_by_game` | `false` | Prefix filenames with the foreground game name |
 | `max_storage_gb` | `0` | Max clips folder size in GB (`0` = unlimited; recycles oldest non-favorite clips) |
-| `upload_provider` | `"litterbox"` | Link upload target: `"litterbox"`, `"catbox"`, `"discord"`, or `"custom"` |
+| `upload_provider` | `"litterbox"` | Link upload target: `"litterbox"`, `"catbox"`, `"discord"`, `"youtube"`, or `"custom"` |
 | `upload_expiry` | `"24h"` | Litterbox retention (`"1h"`, `"12h"`, `"24h"`, `"72h"`) |
 | `upload_url` | `""` | Discord Webhook URL or custom multipart POST URL |
 | `upload_userhash` | `""` | Optional Catbox account userhash |
+| `youtube_client_id` / `youtube_client_secret` | `""` | Google Cloud Desktop OAuth credentials for direct YouTube upload |
+| `youtube_privacy` | `"unlisted"` | Default YouTube privacy (`"unlisted"`, `"private"`, or `"public"`) |
 
 ## Architecture
 

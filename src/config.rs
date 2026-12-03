@@ -43,6 +43,8 @@ pub enum UploadProvider {
     Catbox,
     /// Envoi direct sur un Webhook Discord (compresse automatiquement sous 10 Mo si besoin).
     Discord,
+    /// Upload direct vers YouTube (OAuth 2.0 + Resumable Upload API v3).
+    Youtube,
     /// Endpoint HTTP POST multipart personnalisé renvoyant l'URL.
     Custom,
 }
@@ -53,6 +55,7 @@ impl UploadProvider {
             Self::Litterbox => "Litterbox (temporary, no account)",
             Self::Catbox => "Catbox (permanent, no account)",
             Self::Discord => "Discord Webhook (auto < 10 MB)",
+            Self::Youtube => "YouTube (direct video upload)",
             Self::Custom => "Custom HTTP POST endpoint",
         }
     }
@@ -62,6 +65,7 @@ impl UploadProvider {
             Self::Litterbox => "Litterbox",
             Self::Catbox => "Catbox",
             Self::Discord => "Discord",
+            Self::Youtube => "YouTube",
             Self::Custom => "Custom",
         }
     }
@@ -140,6 +144,14 @@ pub struct Config {
     pub upload_url: String,
     /// Userhash Catbox optionnel (pour rattacher les uploads à un compte Catbox).
     pub upload_userhash: String,
+    /// OAuth 2.0 Desktop Client ID (Google Cloud Console) pour l'upload YouTube.
+    pub youtube_client_id: String,
+    /// OAuth 2.0 Desktop Client Secret pour l'upload YouTube.
+    pub youtube_client_secret: String,
+    /// Refresh token OAuth 2.0 obtenu après connexion Google.
+    pub youtube_refresh_token: String,
+    /// Visibilité par défaut sur YouTube : "unlisted", "private", ou "public".
+    pub youtube_privacy: String,
 }
 
 impl Default for Config {
@@ -178,6 +190,10 @@ impl Default for Config {
             upload_expiry: "24h".into(),
             upload_url: String::new(),
             upload_userhash: String::new(),
+            youtube_client_id: String::new(),
+            youtube_client_secret: String::new(),
+            youtube_refresh_token: String::new(),
+            youtube_privacy: "unlisted".into(),
         }
     }
 }
