@@ -214,12 +214,13 @@ impl ClipApp {
     }
 
     /// Lance un upload par lien depuis la galerie (puis copie le lien dans le presse-papiers).
-    pub(super) fn start_gallery_upload(&mut self, src: PathBuf) {
+    pub(super) fn start_gallery_upload(&mut self, src: PathBuf, provider: crate::config::UploadProvider) {
         if self.uploading.is_some() {
             self.toasts.err("An upload is already running");
             return;
         }
-        let cfg = self.upload_config();
+        let mut cfg = self.upload_config();
+        cfg.provider = provider;
         let provider_name = cfg.provider.short_name();
         let label = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
         let progress = Arc::new(AtomicU32::new(0f32.to_bits()));

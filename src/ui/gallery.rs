@@ -329,7 +329,7 @@ impl ClipApp {
                     Err(e) => self.toasts.err(format!("{e:#}")),
                 },
                 CardAction::Compress(mb) => self.start_gallery_compress(path, mb),
-                CardAction::Upload => self.start_gallery_upload(path),
+                CardAction::Upload(provider) => self.start_gallery_upload(path, provider),
                 CardAction::Reveal => crate::sys::shell::reveal_in_explorer(&path),
                 CardAction::ToggleFavorite => {
                     if let Some(c) = self.library.clips.iter_mut().find(|c| c.path == path) {
@@ -395,7 +395,7 @@ enum CardAction {
     ToggleFavorite,
     Copy,
     Compress(u32),
-    Upload,
+    Upload(crate::config::UploadProvider),
     Reveal,
     Delete,
 }
@@ -528,12 +528,34 @@ fn clip_card(ui: &mut egui::Ui, clip: &library::Clip, w: f32, selected: bool) ->
         if ui.button("Copy (Ctrl+V in Discord…)").clicked() {
             act = Some(CardAction::Copy);
         }
-        if ui.button("Share link (upload)").clicked() {
-            act = Some(CardAction::Upload);
-        }
+        ui.menu_button("Share link (upload)", |ui| {
+            use crate::config::UploadProvider;
+            let providers: &[(UploadProvider, &str)] = if clip.is_image {
+                &[
+                    (UploadProvider::Litterbox, "temporary link"),
+                    (UploadProvider::Catbox, "permanent link"),
+                    (UploadProvider::Discord, "webhook"),
+                    (UploadProvider::Custom, "custom endpoint"),
+                ]
+            } else {
+                &[
+                    (UploadProvider::Litterbox, "temporary link"),
+                    (UploadProvider::Catbox, "permanent link"),
+                    (UploadProvider::Discord, "webhook"),
+                    (UploadProvider::Youtube, "video upload"),
+                    (UploadProvider::Custom, "custom endpoint"),
+                ]
+            };
+            for &(p, hint) in providers {
+                if ui.button(format!("{}  ·  {hint}", p.short_name())).clicked() {
+                    act = Some(CardAction::Upload(p));
+                    ui.close();
+                }
+            }
+        });
         if !clip.is_image {
             ui.menu_button("Compress & copy", |ui| {
-                for (mb, hint) in [(20u32, "Discord free"), (25, "email"), (1000, "Discord Nitro")] {
+                for (mb, hint) in [(20u32, "Discord free"), (1000, "Discord Nitro")] {
                     let size_lbl = if mb >= 1000 && mb % 1000 == 0 {
                         format!("{} GB", mb / 1000)
                     } else {

@@ -17,7 +17,7 @@
 - **Automatic GPU HDR → SDR tone-mapping**: WGC `R16G16B16A16Float` capture + D3D11 `ID3D11VideoContext1` scRGB → BT.709 NV12 hardware tone-mapping + HDR-safe PNG screenshots.
 - **Discreet in-game toast overlay**: click-through, no-activate Win32 layered topmost notifications (*Clip saved*, *Screenshot saved*, *Microphone ON/muted*) with zero game hooking.
 - **Enhanced clip editor**: filmstrip preview + normalized audio waveform timeline, **Cut middle / multi-trim** lossless stitching (`X` shortcut), and **native animated GIF export** (median-cut 256-color palette + 4×4 Bayer dithering + LZW).
-- **One-click gallery compression**: hover pill (`⚡ 20 MB`) and context menu options (**20 MB Discord free**, **25 MB email**, **1 GB Discord Nitro**) directly on gallery cards with live progress & cancel banner.
+- **One-click gallery compression**: hover pill (`⚡ 20 MB`) and context menu options (**20 MB Discord free**, **1 GB Discord Nitro**) directly on gallery cards with live progress & cancel banner.
 - **Link sharing (WinHTTP upload)**: 1-click upload from the player or gallery to **Litterbox**, **Catbox**, **Discord Webhook** (auto-compresses > 9.5 MB), or a **Custom HTTP POST** endpoint, copying the returned URL to the clipboard automatically.
 - **Redesigned UI**: Medal.tv-inspired layout with WinRust Plus monochrome dark theme, fully in English.
 

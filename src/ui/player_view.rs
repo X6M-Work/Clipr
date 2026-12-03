@@ -79,9 +79,8 @@ type Progress = Arc<AtomicU32>;
 type CompressResult = anyhow::Result<(PathBuf, u64)>;
 
 /// Tailles proposées pour la compression (Mo) et leur usage typique.
-const COMPRESS_TARGETS: [(u32, &str); 4] = [
+const COMPRESS_TARGETS: [(u32, &str); 3] = [
     (20, "Discord free"),
-    (25, "email, messaging"),
     (100, "high quality"),
     (1000, "Discord Nitro"),
 ];
@@ -462,12 +461,31 @@ impl PlayerView {
                         }
                     }
                     None => {
-                        let tip = format!(
-                            "Upload via {} & copy link (configure in Settings → Storage & Share)",
-                            upload_cfg.provider.short_name()
-                        );
-                        if ui.button("Share link").on_hover_text(tip).clicked() {
-                            self.start_upload(upload_cfg.clone());
+                        let mut chosen = None;
+                        ui.menu_button("Share link", |ui| {
+                            use crate::config::UploadProvider;
+                            ui.label(
+                                RichText::new("Uploads this clip & copies the link (configure credentials in Settings)")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            for (p, hint) in [
+                                (UploadProvider::Litterbox, "temporary link"),
+                                (UploadProvider::Catbox, "permanent link"),
+                                (UploadProvider::Discord, "webhook"),
+                                (UploadProvider::Youtube, "video upload"),
+                                (UploadProvider::Custom, "custom endpoint"),
+                            ] {
+                                if ui.button(format!("{}  ·  {hint}", p.short_name())).clicked() {
+                                    chosen = Some(p);
+                                    ui.close();
+                                }
+                            }
+                        });
+                        if let Some(p) = chosen {
+                            let mut cfg = upload_cfg.clone();
+                            cfg.provider = p;
+                            self.start_upload(cfg);
                         }
                     }
                 }
