@@ -346,6 +346,23 @@ impl SettingsView {
                 * self.draft.buffer_seconds as f64
                 / 8000.0;
             ui.label(RichText::new(format!("Estimated RAM / full clip size: ≈ {mb:.0} MB")).small().color(MUTED));
+
+            let eff_h = if self.draft.output_height == 0 {
+                chosen.map_or(1080, |m| m.height)
+            } else {
+                self.draft.output_height
+            };
+            if let Some((msg, suggested_mbps)) =
+                bitrate_advisory(eff_h, self.draft.fps, self.draft.video_codec, self.draft.video_bitrate_kbps)
+            {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(msg).small().color(Color32::from_rgb(245, 190, 90)));
+                    if ui.small_button(format!("Set to {suggested_mbps} Mbps")).clicked() {
+                        self.draft.video_bitrate_kbps = suggested_mbps * 1000;
+                    }
+                });
+            }
         });
 
         section(ui, "Game detection & overlay", |ui| {
@@ -1147,6 +1164,49 @@ fn key_name(k: Key) -> Option<String> {
     }
 }
 
+/// Renvoie un avertissement + bitrate conseillé (Mbps) si le débit choisi est
+/// nettement trop haut ou trop bas pour `(height, fps, codec)`.
+fn bitrate_advisory(height: u32, fps: u32, codec: VideoCodec, kbps: u32) -> Option<(String, u32)> {
+    let mbps = (kbps as f64 / 1000.0).round() as u32;
+    let pixel_scale = (height.max(240) as f64 / 1080.0).powi(2).clamp(0.2, 4.0);
+    let fps_scale = match fps {
+        0..=30 => 0.65,
+        31..=60 => 1.0,
+        _ => 1.55,
+    };
+    let codec_scale = match codec {
+        VideoCodec::H264 => 1.0,
+        VideoCodec::Hevc => 0.72,
+        VideoCodec::Av1 => 0.65,
+    };
+    let scale = pixel_scale * fps_scale * codec_scale;
+    let rec_min = (10.0 * scale).round().clamp(2.0, 40.0) as u32;
+    let rec_max = ((20.0 * scale).round() as u32).clamp(rec_min + 2, 50);
+    let sweet = ((14.0 * scale).round() as u32).clamp(rec_min, rec_max);
+    let low = ((6.0 * scale).round() as u32).clamp(2, rec_min);
+    let high = ((26.0 * scale).round() as u32).clamp((rec_max + 2).min(50), 50);
+
+    if mbps > high && high < 50 {
+        Some((
+            format!(
+                "⚠ High bitrate for {height}p {fps}fps {} — {rec_min}–{rec_max} Mbps gives similar quality with much smaller files.",
+                codec.short_name()
+            ),
+            sweet,
+        ))
+    } else if mbps < low {
+        Some((
+            format!(
+                "⚠ Low bitrate for {height}p {fps}fps {} — fast motion may look blocky (recommended: {rec_min}–{rec_max} Mbps).",
+                codec.short_name()
+            ),
+            sweet,
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1169,5 +1229,23 @@ mod tests {
         assert_eq!(key_name(Key::S).as_deref(), Some("KeyS"));
         assert_eq!(key_name(Key::Num5).as_deref(), Some("Digit5"));
         assert!("Alt+F9".parse::<global_hotkey::hotkey::HotKey>().is_ok());
+    }
+
+    #[test]
+    fn bitrate_advisory_warns_when_overkill_or_too_low() {
+        // 720p60 H.264 à 40 Mbps : trop haut
+        let (msg, sug) = bitrate_advisory(720, 60, VideoCodec::H264, 40_000).unwrap();
+        assert!(msg.contains("High bitrate"));
+        assert!((5..=10).contains(&sug));
+        // 720p60 H.264 à 8 Mbps : parfait
+        assert!(bitrate_advisory(720, 60, VideoCodec::H264, 8_000).is_none());
+        // 1080p60 H.264 à 12 Mbps et 20 Mbps (presets Balanced & High) : parfait
+        assert!(bitrate_advisory(1080, 60, VideoCodec::H264, 12_000).is_none());
+        assert!(bitrate_advisory(1080, 60, VideoCodec::H264, 20_000).is_none());
+        // 1080p60 H.264 à 3 Mbps : trop bas
+        let (msg, _) = bitrate_advisory(1080, 60, VideoCodec::H264, 3_000).unwrap();
+        assert!(msg.contains("Low bitrate"));
+        // 4K60 H.264 à 50 Mbps : jamais considéré trop haut
+        assert!(bitrate_advisory(2160, 60, VideoCodec::H264, 50_000).is_none());
     }
 }
