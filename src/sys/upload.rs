@@ -149,6 +149,29 @@ pub fn upload(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -
     result
 }
 
+/// Formate une erreur HTTP proprement (sans afficher de HTML brut dans le toast).
+fn format_http_error(status: u32, body: &str) -> String {
+    let trimmed = body.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("<html") || lower.contains("<!doctype") {
+        if let (Some(a), Some(b)) = (lower.find("<title>"), lower.find("</title>")) {
+            if a + 7 < b {
+                let title = trimmed[a + 7..b].trim();
+                if !title.is_empty() {
+                    return format!("HTTP {status} ({title}) — remote server error, try another provider");
+                }
+            }
+        }
+        return format!("HTTP {status} — remote server error, try another provider");
+    }
+    let snippet: String = trimmed.chars().take(160).collect();
+    if snippet.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {snippet}")
+    }
+}
+
 /// Extrait l'URL renvoyée (texte brut ou JSON `"url"` / `"link"`).
 fn extract_url_from_response(body: &str) -> Option<String> {
     let trimmed = body.trim();
@@ -362,8 +385,13 @@ fn post_multipart(
         }
         let body = String::from_utf8_lossy(&resp).into_owned();
         if !(200..300).contains(&status) {
-            let snippet: String = body.trim().chars().take(160).collect();
-            bail!("HTTP {status}: {snippet}");
+            // Certains hébergeurs (ex. Catbox) renvoient parfois un code 500 tout en
+            // ayant bien enregistré le fichier et renvoyé son URL dans le corps.
+            if extract_url_from_response(&body).is_some() {
+                let _ = progress(1.0);
+                return Ok(body);
+            }
+            bail!("{}", format_http_error(status, &body));
         }
         let _ = progress(1.0);
         Ok(body)
