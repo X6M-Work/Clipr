@@ -47,11 +47,30 @@ pub struct UploadResult {
 
 /// Envoie `path` vers le fournisseur configuré, avec suivi d'avancement (0..1)
 /// et annulation (`progress` renvoie `false`).
+/// Si ce fichier a déjà été publié sur ce service (et que le lien n'a pas expiré),
+/// renvoie immédiatement le lien mémorisé sans ré-uploader.
 pub fn upload(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -> Result<UploadResult> {
-    if cfg.provider == UploadProvider::Youtube {
-        return upload_youtube(path, cfg, progress);
+    if let Some(url) = cached_link(path, cfg.provider) {
+        let _ = progress(1.0);
+        return Ok(UploadResult {
+            url: Some(url),
+            summary: format!("{} link copied (already uploaded)", cfg.provider.short_name()),
+        });
     }
 
+    let res = if cfg.provider == UploadProvider::Youtube {
+        upload_youtube(path, cfg, progress)
+    } else {
+        upload_multipart(path, cfg, progress)
+    }?;
+
+    if let Some(ref url) = res.url {
+        save_cached_link(path, cfg.provider, url, &cfg.expiry);
+    }
+    Ok(res)
+}
+
+fn upload_multipart(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -> Result<UploadResult> {
     let mut temp_file: Option<std::path::PathBuf> = None;
     let mut effective_path = path.to_path_buf();
     let mut progress_offset = 0.0f32;
@@ -147,6 +166,114 @@ pub fn upload(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> bool) -
         let _ = std::fs::remove_file(tmp);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// Cache de liens uploadés par fichier (flux NTFS secondaire `:clipr.links`)
+// ---------------------------------------------------------------------------
+
+fn links_stream(path: &Path) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(":clipr.links");
+    std::path::PathBuf::from(s)
+}
+
+fn provider_key(p: UploadProvider) -> &'static str {
+    match p {
+        UploadProvider::Litterbox => "litterbox",
+        UploadProvider::Catbox => "catbox",
+        UploadProvider::Discord => "discord",
+        UploadProvider::Youtube => "youtube",
+        UploadProvider::Custom => "custom",
+    }
+}
+
+fn now_unix_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn litterbox_ttl_s(expiry: &str) -> u64 {
+    let hours = match expiry {
+        "1h" => 1,
+        "12h" => 12,
+        "72h" => 72,
+        _ => 24,
+    };
+    // Marge de 60 s pour éviter de copier un lien sur le point d'expirer.
+    hours * 3600 - 60
+}
+
+fn read_link_entries(path: &Path) -> Vec<(String, u64, String)> {
+    let Ok(text) = std::fs::read_to_string(links_stream(path)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(3, '|');
+            let k = it.next()?.trim();
+            let exp: u64 = it.next()?.trim().parse().ok()?;
+            let url = it.next()?.trim();
+            if k.is_empty() || url.is_empty() {
+                return None;
+            }
+            Some((k.to_string(), exp, url.to_string()))
+        })
+        .collect()
+}
+
+/// Renvoie le lien déjà uploadé pour `(path, provider)` s'il existe et n'a pas expiré.
+pub fn cached_link(path: &Path, provider: UploadProvider) -> Option<String> {
+    let key = provider_key(provider);
+    let now = now_unix_s();
+    read_link_entries(path)
+        .into_iter()
+        .find(|(k, exp, _)| k == key && (*exp == 0 || now < *exp))
+        .map(|(_, _, url)| url)
+}
+
+/// Vrai si au moins un lien actif est mémorisé sur ce fichier.
+pub fn has_any_cached_link(path: &Path) -> bool {
+    let now = now_unix_s();
+    read_link_entries(path).into_iter().any(|(_, exp, _)| exp == 0 || now < exp)
+}
+
+/// Mémorise le lien uploadé dans le flux NTFS secondaire du fichier (sans changer sa date).
+pub fn save_cached_link(path: &Path, provider: UploadProvider, url: &str, expiry: &str) {
+    let key = provider_key(provider);
+    let now = now_unix_s();
+    let exp = if provider == UploadProvider::Litterbox {
+        now.saturating_add(litterbox_ttl_s(expiry))
+    } else {
+        0
+    };
+    let mut entries: Vec<(String, u64, String)> = read_link_entries(path)
+        .into_iter()
+        .filter(|(k, e, _)| k != key && (*e == 0 || now < *e))
+        .collect();
+    entries.push((key.to_string(), exp, url.to_string()));
+    let body: String = entries.iter().map(|(k, e, u)| format!("{k}|{e}|{u}\n")).collect();
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if std::fs::write(links_stream(path), body.as_bytes()).is_ok() {
+        if let Some(m) = modified {
+            if let Ok(f) = std::fs::File::options().write(true).open(path) {
+                let _ = f.set_modified(m);
+            }
+        }
+    }
+}
+
+/// Efface les liens mémorisés sur ce fichier (permet de forcer un nouvel upload).
+pub fn clear_cached_links(path: &Path) {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if std::fs::remove_file(links_stream(path)).is_ok() {
+        if let Some(m) = modified {
+            if let Ok(f) = std::fs::File::options().write(true).open(path) {
+                let _ = f.set_modified(m);
+            }
+        }
+    }
 }
 
 /// Formate une erreur HTTP proprement (sans afficher de HTML brut dans le toast).
@@ -1003,5 +1130,41 @@ mod tests {
             youtube_title_from_path(Path::new("C:\\Videos\\Valorant_2026-12-03_21-00-00.mp4")),
             "Valorant 2026-12-03 21-00-00"
         );
+    }
+
+    #[test]
+    fn caches_links_in_ntfs_ads_and_preserves_mtime() {
+        let dir = std::env::temp_dir().join(format!("clipr-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("clip.mp4");
+        std::fs::write(&p, b"fake-mp4").unwrap();
+        let before = std::fs::metadata(&p).unwrap().modified().unwrap();
+
+        assert_eq!(cached_link(&p, UploadProvider::Catbox), None);
+        assert!(!has_any_cached_link(&p));
+
+        save_cached_link(&p, UploadProvider::Catbox, "https://files.catbox.moe/abc.mp4", "24h");
+        save_cached_link(&p, UploadProvider::Youtube, "https://youtu.be/dQw4w9WgXcQ", "24h");
+        assert_eq!(
+            cached_link(&p, UploadProvider::Catbox).as_deref(),
+            Some("https://files.catbox.moe/abc.mp4")
+        );
+        assert_eq!(
+            cached_link(&p, UploadProvider::Youtube).as_deref(),
+            Some("https://youtu.be/dQw4w9WgXcQ")
+        );
+        assert_eq!(cached_link(&p, UploadProvider::Discord), None);
+        assert!(has_any_cached_link(&p));
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before);
+
+        // Un lien expiré n'est pas renvoyé.
+        std::fs::write(links_stream(&p), b"litterbox|1|https://litter.catbox.moe/old.mp4\n").unwrap();
+        assert_eq!(cached_link(&p, UploadProvider::Litterbox), None);
+        assert!(!has_any_cached_link(&p));
+
+        let before_clear = std::fs::metadata(&p).unwrap().modified().unwrap();
+        clear_cached_links(&p);
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before_clear);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

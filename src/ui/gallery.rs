@@ -330,6 +330,10 @@ impl ClipApp {
                 },
                 CardAction::Compress(mb) => self.start_gallery_compress(path, mb),
                 CardAction::Upload(provider) => self.start_gallery_upload(path, provider),
+                CardAction::ClearLinks => {
+                    crate::sys::upload::clear_cached_links(&path);
+                    self.toasts.ok("Saved upload links cleared");
+                }
                 CardAction::Reveal => crate::sys::shell::reveal_in_explorer(&path),
                 CardAction::ToggleFavorite => {
                     if let Some(c) = self.library.clips.iter_mut().find(|c| c.path == path) {
@@ -396,6 +400,7 @@ enum CardAction {
     Copy,
     Compress(u32),
     Upload(crate::config::UploadProvider),
+    ClearLinks,
     Reveal,
     Delete,
 }
@@ -547,8 +552,21 @@ fn clip_card(ui: &mut egui::Ui, clip: &library::Clip, w: f32, selected: bool) ->
                 ]
             };
             for &(p, hint) in providers {
-                if ui.button(format!("{}  ·  {hint}", p.short_name())).clicked() {
+                let has_link = crate::sys::upload::cached_link(&clip.path, p).is_some();
+                let label = if has_link {
+                    format!("{}  ·  copy saved link ✓", p.short_name())
+                } else {
+                    format!("{}  ·  {hint}", p.short_name())
+                };
+                if ui.button(label).clicked() {
                     act = Some(CardAction::Upload(p));
+                    ui.close();
+                }
+            }
+            if crate::sys::upload::has_any_cached_link(&clip.path) {
+                ui.separator();
+                if ui.button("Clear saved links (re-upload)").clicked() {
+                    act = Some(CardAction::ClearLinks);
                     ui.close();
                 }
             }

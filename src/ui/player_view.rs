@@ -476,16 +476,35 @@ impl PlayerView {
                                 (UploadProvider::Youtube, "video upload"),
                                 (UploadProvider::Custom, "custom endpoint"),
                             ] {
-                                if ui.button(format!("{}  ·  {hint}", p.short_name())).clicked() {
+                                let has_link = crate::sys::upload::cached_link(&self.path, p).is_some();
+                                let label = if has_link {
+                                    format!("{}  ·  copy saved link ✓", p.short_name())
+                                } else {
+                                    format!("{}  ·  {hint}", p.short_name())
+                                };
+                                if ui.button(label).clicked() {
                                     chosen = Some(p);
+                                    ui.close();
+                                }
+                            }
+                            if crate::sys::upload::has_any_cached_link(&self.path) {
+                                ui.separator();
+                                if ui.button("Clear saved links (re-upload)").clicked() {
+                                    crate::sys::upload::clear_cached_links(&self.path);
+                                    toasts.ok("Saved upload links cleared");
                                     ui.close();
                                 }
                             }
                         });
                         if let Some(p) = chosen {
-                            let mut cfg = upload_cfg.clone();
-                            cfg.provider = p;
-                            self.start_upload(cfg);
+                            if let Some(url) = crate::sys::upload::cached_link(&self.path, p) {
+                                let _ = crate::sys::shell::copy_text_to_clipboard(&url);
+                                toasts.ok(format!("{} link copied (already uploaded)", p.short_name()));
+                            } else {
+                                let mut cfg = upload_cfg.clone();
+                                cfg.provider = p;
+                                self.start_upload(cfg);
+                            }
                         }
                     }
                 }

@@ -215,6 +215,11 @@ impl ClipApp {
 
     /// Lance un upload par lien depuis la galerie (puis copie le lien dans le presse-papiers).
     pub(super) fn start_gallery_upload(&mut self, src: PathBuf, provider: crate::config::UploadProvider) {
+        if let Some(url) = crate::sys::upload::cached_link(&src, provider) {
+            let _ = crate::sys::shell::copy_text_to_clipboard(&url);
+            self.toasts.ok(format!("{} link copied (already uploaded)", provider.short_name()));
+            return;
+        }
         if self.uploading.is_some() {
             self.toasts.err("An upload is already running");
             return;
