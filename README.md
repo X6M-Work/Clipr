@@ -6,21 +6,24 @@ Keeps the last **N** seconds of gameplay continuously in RAM using zero-copy GPU
 
 ## Highlights
 
-- **Zero-copy GPU pipeline**: Windows Graphics Capture (WGC) → D3D11 `ID3D11VideoProcessor` (NV12 + scaling) → Media Foundation hardware encoder (**H.264**, **HEVC / H.265**, or **AV1** with automatic fallback to H.264) → in-memory encoded ring buffer → custom faststart MP4 muxer.
+- **Zero-copy GPU pipeline**: Windows Graphics Capture (WGC) → D3D11 `ID3D11VideoProcessor` (NV12 + scaling) → Media Foundation hardware encoder (**H.264**, **HEVC / H.265**, or **AV1** with automatic fallback to H.264) at **30 / 60 / 120 fps** → in-memory encoded ring buffer → custom faststart MP4 muxer.
+- **Full Session Recording**: Record entire matches continuously straight to disk with no RAM buffer cap (2-pass disk-spooled faststart MP4 muxing using <10 MB RAM), toggled from the sidebar, system tray, or a global hotkey.
 - **Automatic GPU HDR → SDR tone-mapping**: Captures HDR displays in `R16G16B16A16Float` (linear scRGB) and hardware tone-maps to SDR BT.709 in the same GPU pass (including HDR-safe PNG screenshots).
-- **Per-game audio & full mic control**:
-  - Explicit output & microphone device pickers (WASAPI)
-  - **Game audio only** via Windows 11 WASAPI Process Loopback (excludes browser, Spotify, Discord…)
+- **Per-game & multi-app audio + full mic control**:
+  - Explicit output & microphone device pickers (WASAPI), plus automatic dual-endpoint capture for gaming headsets with separate Game/Chat devices
+  - **Game audio only + extra apps** via Windows 11 WASAPI Process Loopback (capture the foreground game plus selected apps like Discord while excluding Spotify/browser)
   - **Push-to-Talk (PTT)** supporting keyboard keys and mouse side buttons (`Mouse3` / `Mouse4` / `Mouse5`) with a 250 ms release tail
   - **Noise gate** (cuts keyboard clacks & background hum between speech)
-  - **True Game / Mic separation**: writes 3 synced AAC tracks (`Clipr Audio` main mix, `Clipr Game` game-only, `Clipr Micro` mic-only) so you can **remove your microphone losslessly** after recording in one click
+  - **True Game / Mic separation**: writes 3 synced AAC tracks (`Clipr Audio` main mix, `Clipr Game` game-only, `Clipr Micro` mic-only) so you can **remove your microphone losslessly** or **rebalance Game & Mic volumes** after recording
 - **Game detection & discreet overlay**:
   - **Auto-record** when a fullscreen/borderless game is running (with a 5 s Alt-Tab grace period)
   - **Game window capture** (`CreateForWindow`) so desktop & Alt-Tabs never leak into clips
-  - Click-through Win32 topmost toast overlay (*Clip saved*, *Screenshot saved*, *Microphone ON/muted*) — zero DirectX/Vulkan hooking, anti-cheat safe, 0% CPU when idle
+  - Click-through Win32 topmost toast overlay (*Clip saved*, *Session saved*, *Screenshot saved*, *Microphone ON/muted*) — zero DirectX/Vulkan hooking, anti-cheat safe, 0% CPU when idle
 - **Built-in native clip library & editor** (separate `egui` process — releases 100% of its RAM when closed):
   - Search, game filters, ★ Favorites (NTFS alternate data streams — survive renames), multi-select copy/trash, and **1-click 10 MB Discord compress** right from the gallery card hover
   - **Filmstrip + audio waveform** timeline, lossless **Trim** & **Cut middle / multi-trim** stitching, lossless **Remove mic** / audio track export
+  - **Frame-by-frame stepping (`,` / `.`) & Save frame as PNG** (full native resolution, saved and copied to clipboard)
+  - **Speed / Slow-motion (`0.25×`–`2×`)**, **independent Game / Mic volume sliders**, and **text / watermark overlay** with live canvas preview and GPU-accelerated export
   - **Native animated GIF export** (median-cut 256-color palette + 4×4 Bayer dithering + LZW, zero external tools)
   - **One-click link upload** via native WinHTTP (**Litterbox**, **Catbox**, **Discord Webhook** with auto < 9.5 MB compression, or **Custom HTTP POST**) with automatic clipboard link copy
 
@@ -50,7 +53,7 @@ powershell -ExecutionPolicy Bypass -File tools\package.ps1
 
 ### Player Keyboard Shortcuts
 
-`Space` / `K` Play/Pause · `←` / `→` (`J` / `L`) ±5 s · `I` / `O` Set trim start/end · `X` Cut middle section · `F` Toggle favorite · `Ctrl+C` Copy file · `Del` Move to Recycle Bin · `Esc` Close trim / back to Library.
+`Space` / `K` Play/Pause · `←` / `→` (`J` / `L`) ±5 s · `,` / `.` Step ±1 frame · `I` / `O` Set trim start/end · `X` Cut middle section · `F` Toggle favorite · `Ctrl+C` Copy file · `Del` Move to Recycle Bin · `Esc` Close trim / back to Library.
 
 ## Configuration — `%APPDATA%\Clipr\config.toml`
 
@@ -59,7 +62,7 @@ All settings can be edited live in the **Settings** tab (hot-reloaded without re
 | Key | Default | Description |
 |---|---|---|
 | `buffer_seconds` | `30` | Replay buffer duration in seconds (`5`–`300`) |
-| `fps` | `60` | Frame rate (`30` or `60`) |
+| `fps` | `60` | Frame rate (`30`, `60`, or `120`) |
 | `output_height` | `0` | Encoded height (`0` = native screen height; GPU downscale) |
 | `video_bitrate_kbps` | `12000` | Average video bitrate (peak-constrained VBR at 1.5×) |
 | `video_codec` | `"h264"` | Hardware video codec: `"h264"`, `"hevc"`, or `"av1"` |
@@ -70,10 +73,12 @@ All settings can be edited live in the **Settings** tab (hot-reloaded without re
 | `hotkey` | `"Alt+F10"` | Global hotkey to save a replay clip |
 | `screenshot_hotkey` | `"Alt+F11"` | Global hotkey for PNG screenshots (`""` = disabled) |
 | `mic_hotkey` | `""` | Global hotkey to toggle microphone on/off |
+| `record_hotkey` | `""` | Global hotkey to start/stop Full Session Recording |
 | `output_dir` | `Videos\Clipr` | Clips output folder |
 | `system_audio` | `true` | Capture system/game audio |
-| `audio_output_device` | `""` | WASAPI output device ID (`""` = Windows default) |
+| `audio_output_device` | `""` | WASAPI output device ID (`""` = Windows default + Communications endpoint) |
 | `game_audio_only` | `false` | Capture only the foreground game's audio (Windows 11 Process Loopback) |
+| `extra_audio_apps` | `[]` | Extra app executables (e.g. `["Discord.exe"]`) to include when `game_audio_only` is enabled |
 | `microphone` | `false` | Capture microphone into clips |
 | `mic_device` | `""` | WASAPI microphone device ID (`""` = Windows default) |
 | `mic_ptt_key` | `""` | Push-to-Talk key or mouse button (`"V"`, `"Mouse4"`, `"LeftAlt"`, …) |

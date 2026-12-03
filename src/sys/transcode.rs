@@ -275,7 +275,7 @@ fn video_stream_index(reader: &IMFSourceReader) -> Result<u32> {
     anyhow::bail!("aucun flux vidéo")
 }
 
-/// `Clip.mp4` → `Clip_10Mo.mp4` (puis `_10Mo_2`…).
+/// `Clip.mp4` → `Clip_10MB.mp4` (puis `_10MB_2`…).
 pub fn output_path(src: &Path, target_mb: u32) -> std::path::PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
     let dir = src.parent().unwrap_or(Path::new("."));
@@ -284,6 +284,534 @@ pub fn output_path(src: &Path, target_mb: u32) -> std::path::PathBuf {
         return first;
     }
     (2..1000).map(|i| dir.join(format!("{stem}_{target_mb}MB_{i}.mp4"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+// ---------------------------------------------------------------------------
+// Export édité : vitesse (0.25×–2×), mixage indépendant Jeu / Micro,
+// découpe multi-segments et filigrane texte (watermark) directement en NV12.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatermarkCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl WatermarkCorner {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top-left",
+            Self::TopRight => "Top-right",
+            Self::BottomLeft => "Bottom-left",
+            Self::BottomRight => "Bottom-right",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Watermark {
+    pub text: String,
+    pub corner: WatermarkCorner,
+    pub opacity: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EditExport {
+    pub segments: Vec<(f64, f64)>,
+    pub speed: f64,
+    pub game_volume: u32,
+    pub mic_volume: u32,
+    pub use_separate_mix: bool,
+    pub watermark: Option<Watermark>,
+}
+
+/// Exporte un clip édité (vitesse, balance Jeu/Micro, watermark, multi-trim) en MP4 H.264/AAC.
+pub fn export_edited(
+    src: &Path,
+    dst: &Path,
+    edit: &EditExport,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<Stats> {
+    let (src_w, src_h, src_fps, dur) = probe(src)?;
+    let w = src_w & !1;
+    let h = src_h & !1;
+    let speed = edit.speed.clamp(0.25, 2.0);
+    let segs: Vec<(f64, f64)> = if edit.segments.is_empty() {
+        vec![(0.0, dur)]
+    } else {
+        edit.segments
+            .iter()
+            .map(|&(a, b)| (a.clamp(0.0, dur), b.clamp(0.0, dur)))
+            .filter(|&(a, b)| b > a + 0.05)
+            .collect()
+    };
+    anyhow::ensure!(!segs.is_empty(), "empty export range");
+    let src_bytes = std::fs::metadata(src)?.len();
+    let est_bps = ((src_bytes as f64 * 8.0 / dur.max(0.5)) as u32).clamp(4_000_000, 35_000_000);
+
+    let wm_stamp = edit
+        .watermark
+        .as_ref()
+        .filter(|wm| !wm.text.trim().is_empty())
+        .map(|wm| (render_watermark_yuva(wm.text.trim(), wm.opacity.clamp(0.15, 1.0)), wm.corner));
+
+    let tmp = dst.with_extension("mp4.part");
+    let r = run_edited(src, &tmp, &segs, w, h, src_fps, est_bps, speed, edit, wm_stamp.as_ref(), progress);
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let bytes = std::fs::metadata(&tmp)?.len();
+    std::fs::rename(&tmp, dst).context("renommage du clip édité")?;
+    let _ = progress(1.0);
+    Ok(Stats { bytes, width: w, height: h, fps: src_fps, video_bps: est_bps })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_edited(
+    src: &Path,
+    dst: &Path,
+    segs: &[(f64, f64)],
+    w: u32,
+    h: u32,
+    fps: u32,
+    video_bps: u32,
+    speed: f64,
+    edit: &EditExport,
+    wm_stamp: Option<&(WatermarkStamp, WatermarkCorner)>,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<()> {
+    let total_s: f64 = segs.iter().map(|&(a, b)| b - a).sum::<f64>().max(0.1);
+    // 1) Prépare l'audio PCM mixé (Jeu * game_vol + Micro * mic_vol) + vitesse.
+    let mixed_pcm = decode_and_mix_audio(src, segs, edit.game_volume, edit.mic_volume, edit.use_separate_mix, speed)?;
+    let has_audio = !mixed_pcm.is_empty();
+
+    // SAFETY: appels COM/MF séquentiels sur ce thread MTA.
+    unsafe {
+        let ra = attrs(2)?;
+        ra.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        ra.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), &ra).context("ouverture du clip")?;
+        let vs = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(vs, true)?;
+
+        let vin = MFCreateMediaType()?;
+        vin.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        vin.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        vin.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?;
+        vin.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?;
+        vin.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        vin.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1u64 << 32 | 1)?;
+        reader.SetCurrentMediaType(vs, None, &vin).context("sortie NV12")?;
+
+        let wa = attrs(2)?;
+        wa.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+        wa.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &wa).context("création du MP4")?;
+
+        let vout = MFCreateMediaType()?;
+        vout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        vout.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        vout.SetUINT32(&MF_MT_AVG_BITRATE, video_bps)?;
+        vout.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?;
+        vout.SetUINT64(&MF_MT_FRAME_RATE, (fps as u64) << 32 | 1)?;
+        vout.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, 1u64 << 32 | 1)?;
+        vout.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        vout.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        let wv = writer.AddStream(&vout).context("flux vidéo H.264")?;
+        writer.SetInputMediaType(wv, &vin, None).context("entrée NV12")?;
+
+        let wau = if has_audio {
+            let ain = MFCreateMediaType()?;
+            ain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            ain.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            ain.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            ain.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            ain.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            ain.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+            ain.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48_000 * 4)?;
+
+            let aout = MFCreateMediaType()?;
+            aout.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            aout.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            aout.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            aout.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            aout.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            aout.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 160_000 / 8)?;
+            let s = writer.AddStream(&aout).context("flux audio AAC")?;
+            writer.SetInputMediaType(s, &ain, None).context("entrée PCM")?;
+            Some(s)
+        } else {
+            None
+        };
+
+        writer.BeginWriting()?;
+
+        // Écrit la vidéo segment par segment avec remise à l'échelle temporelle `speed` et watermark NV12.
+        let mut out_cursor: i64 = 0;
+        let mut done_s = 0.0f64;
+        for &(seg_a, seg_b) in segs {
+            let start = (seg_a * TICKS as f64) as i64;
+            let end = (seg_b * TICKS as f64) as i64;
+            let mut pv = PROPVARIANT::default();
+            (*pv.Anonymous.Anonymous).vt = VT_I8;
+            (*pv.Anonymous.Anonymous).Anonymous.hVal = start;
+            let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
+
+            let mut seg_first_ts: Option<i64> = None;
+            let mut last_out_ts = out_cursor - 1;
+            let mut seg_max_out = out_cursor;
+
+            loop {
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample = None;
+                reader.ReadSample(vs, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 || ts >= end {
+                    break;
+                }
+                let Some(s) = sample.filter(|_| ts >= start) else { continue };
+                let base = *seg_first_ts.get_or_insert(ts);
+                let out_ts = out_cursor + (((ts - base) as f64 / speed).round() as i64);
+                if out_ts <= last_out_ts {
+                    continue;
+                }
+                last_out_ts = out_ts;
+                let orig_dur = s.GetSampleDuration().unwrap_or(TICKS / fps as i64);
+                let out_dur = ((orig_dur as f64 / speed).round() as i64).max(1);
+                seg_max_out = out_ts + out_dur;
+
+                if let Some((stamp, corner)) = wm_stamp {
+                    blend_watermark_on_nv12_sample(&s, w, h, stamp, *corner);
+                }
+                s.SetSampleTime(out_ts)?;
+                s.SetSampleDuration(out_dur)?;
+                writer.WriteSample(wv, &s)?;
+
+                let frac = ((done_s + (ts - start).max(0) as f64 / TICKS as f64) / total_s).clamp(0.0, 0.92);
+                if !progress(frac as f32) {
+                    anyhow::bail!("export cancelled");
+                }
+            }
+            out_cursor = seg_max_out;
+            done_s += seg_b - seg_a;
+        }
+
+        // Écrit la piste audio PCM mixée par blocs de 1024 trames stéréo (21,3 ms).
+        if let Some(a_stream) = wau {
+            const CHUNK_FRAMES: usize = 1024;
+            let mut frame_idx = 0usize;
+            for chunk in mixed_pcm.chunks(CHUNK_FRAMES * 2) {
+                let n_frames = chunk.len() / 2;
+                let byte_len = chunk.len() * 2;
+                let buf = MFCreateMemoryBuffer(byte_len as u32)?;
+                let mut p = std::ptr::null_mut();
+                buf.Lock(&mut p, None, None)?;
+                std::ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, p, byte_len);
+                buf.Unlock()?;
+                buf.SetCurrentLength(byte_len as u32)?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buf)?;
+                let ts = (frame_idx as i128 * TICKS as i128 / 48_000) as i64;
+                let dur = (n_frames as i128 * TICKS as i128 / 48_000) as i64;
+                sample.SetSampleTime(ts)?;
+                sample.SetSampleDuration(dur)?;
+                writer.WriteSample(a_stream, &sample)?;
+                frame_idx += n_frames;
+            }
+        }
+
+        writer.Finalize().context("finalisation du MP4")?;
+    }
+    Ok(())
+}
+
+/// Décode les pistes audio des segments, mixe `Game * game_vol + Mic * mic_vol`,
+/// puis rééchantillonne selon `speed`.
+fn decode_and_mix_audio(
+    src: &Path,
+    segs: &[(f64, f64)],
+    game_vol: u32,
+    mic_vol: u32,
+    use_separate_mix: bool,
+    speed: f64,
+) -> Result<Vec<i16>> {
+    // Trouve les indices de flux audio natifs dans le fichier.
+    let audio_streams: Vec<u32> = unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), None).context("ouverture audio")?;
+        let mut v = Vec::new();
+        for i in 0..16u32 {
+            match reader.GetNativeMediaType(i, 0) {
+                Ok(t) if t.GetGUID(&MF_MT_MAJOR_TYPE).is_ok_and(|g| g == MFMediaType_Audio) => v.push(i),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        v
+    };
+    if audio_streams.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut combined: Vec<i16> = Vec::new();
+    for &(seg_a, seg_b) in segs {
+        let seg_pcm = if use_separate_mix && audio_streams.len() >= 3 {
+            // Piste 1 = Clipr Game, Piste 2 = Clipr Micro (piste 0 = mix principal).
+            let g = if game_vol > 0 { decode_audio_stream_pcm(src, audio_streams[1], seg_a, seg_b)? } else { Vec::new() };
+            let m = if mic_vol > 0 { decode_audio_stream_pcm(src, audio_streams[2], seg_a, seg_b)? } else { Vec::new() };
+            mix_pcm_tracks(&g, game_vol, &m, mic_vol)
+        } else if game_vol > 0 {
+            let a = decode_audio_stream_pcm(src, audio_streams[0], seg_a, seg_b)?;
+            mix_pcm_tracks(&a, game_vol, &[], 0)
+        } else {
+            Vec::new()
+        };
+        combined.extend_from_slice(&seg_pcm);
+    }
+    if (speed - 1.0).abs() > 0.01 && !combined.is_empty() {
+        Ok(resample_pcm_speed(&combined, speed))
+    } else {
+        Ok(combined)
+    }
+}
+
+fn decode_audio_stream_pcm(src: &Path, stream_idx: u32, start_s: f64, end_s: f64) -> Result<Vec<i16>> {
+    let start = (start_s * TICKS as f64) as i64;
+    let end = (end_s * TICKS as f64) as i64;
+    let mut out = Vec::new();
+    // SAFETY: appels COM/MF séquentiels sur thread MTA.
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), None)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(stream_idx, true)?;
+
+        let mt = MFCreateMediaType()?;
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+        mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        reader.SetCurrentMediaType(stream_idx, None, &mt)?;
+
+        if start > 0 {
+            let mut pv = PROPVARIANT::default();
+            (*pv.Anonymous.Anonymous).vt = VT_I8;
+            (*pv.Anonymous.Anonymous).Anonymous.hVal = start;
+            let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
+        }
+
+        loop {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample = None;
+            reader.ReadSample(stream_idx, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 || ts >= end {
+                break;
+            }
+            let Some(s) = sample.filter(|_| ts + 250_000 >= start) else { continue };
+            let buf = s.ConvertToContiguousBuffer()?;
+            let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+            buf.Lock(&mut p, None, Some(&mut len))?;
+            let pcm = std::slice::from_raw_parts(p as *const i16, len as usize / 2);
+            out.extend_from_slice(pcm);
+            buf.Unlock()?;
+        }
+    }
+    Ok(out)
+}
+
+fn mix_pcm_tracks(a: &[i16], vol_a: u32, b: &[i16], vol_b: u32) -> Vec<i16> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let sa = *a.get(i).unwrap_or(&0) as i64 * vol_a as i64 / 100;
+        let sb = *b.get(i).unwrap_or(&0) as i64 * vol_b as i64 / 100;
+        out.push((sa + sb).clamp(i16::MIN as i64, i16::MAX as i64) as i16);
+    }
+    out
+}
+
+/// Rééchantillonnage linéaire stéréo (2 canaux) pour aligner l'audio sur `speed`.
+fn resample_pcm_speed(pcm: &[i16], speed: f64) -> Vec<i16> {
+    let in_frames = pcm.len() / 2;
+    if in_frames < 2 {
+        return pcm.to_vec();
+    }
+    let out_frames = ((in_frames as f64 / speed).round() as usize).max(1);
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for i in 0..out_frames {
+        let pos = (i as f64 * speed).min((in_frames - 1) as f64);
+        let idx = pos.floor() as usize;
+        let frac = pos - idx as f64;
+        let next = (idx + 1).min(in_frames - 1);
+        for ch in 0..2 {
+            let s0 = pcm[idx * 2 + ch] as f64;
+            let s1 = pcm[next * 2 + ch] as f64;
+            out.push((s0 + (s1 - s0) * frac).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        }
+    }
+    out
+}
+
+struct WatermarkStamp {
+    w: usize,
+    h: usize,
+    /// Par pixel : (Y, U, V, alpha 0..255)
+    yuva: Vec<[u8; 4]>,
+}
+
+/// Rend le texte du filigrane une seule fois via GDI sur un fond sombre semi-transparent.
+fn render_watermark_yuva(text: &str, opacity: f32) -> WatermarkStamp {
+    use windows::core::w;
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::*;
+
+    let w = (text.chars().count() as i32 * 11 + 28).clamp(96, 520);
+    let h = 36i32;
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    // SAFETY: DIB 32 bits top-down en mémoire + dessin texte GDI + libération propre.
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        if let Ok(bmp) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            if !bits.is_null() {
+                let old = SelectObject(mem_dc, bmp.into());
+                let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+                // Fond sombre #0C0C10
+                for px in slice.chunks_exact_mut(4) {
+                    px[0] = 0x10;
+                    px[1] = 0x0C;
+                    px[2] = 0x0C;
+                    px[3] = 0xFF;
+                }
+                let _ = SetBkMode(mem_dc, TRANSPARENT);
+                let font = CreateFontW(
+                    -19,
+                    0,
+                    0,
+                    0,
+                    FW_SEMIBOLD.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    ANTIALIASED_QUALITY,
+                    0,
+                    w!("Segoe UI"),
+                );
+                let old_f = SelectObject(mem_dc, font.into());
+                let _ = SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+                let mut tr = RECT { left: 10, top: 6, right: w - 10, bottom: h - 4 };
+                let mut tw: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(mem_dc, &mut tw, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(mem_dc, old_f);
+                let _ = DeleteObject(font.into());
+                bgra.copy_from_slice(slice);
+                SelectObject(mem_dc, old);
+            }
+            let _ = DeleteObject(bmp.into());
+        }
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+
+    let mut yuva = Vec::with_capacity((w * h) as usize);
+    let base_a = (opacity * 210.0).clamp(0.0, 255.0);
+    for py in 0..h {
+        for px in 0..w {
+            let i = ((py * w + px) * 4) as usize;
+            let b = bgra[i] as f32;
+            let g = bgra[i + 1] as f32;
+            let r = bgra[i + 2] as f32;
+            // Coins arrondis doux (rayon 8 px)
+            let dx = ((px as f32 + 0.5) - w as f32 * 0.5).abs() - (w as f32 * 0.5 - 8.0);
+            let dy = ((py as f32 + 0.5) - h as f32 * 0.5).abs() - (h as f32 * 0.5 - 8.0);
+            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - 8.0;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            let a = (cov * base_a).round() as u8;
+            // Conversion BT.709 RGB → YUV studio
+            let yv = (16.0 + 0.183 * r + 0.614 * g + 0.062 * b).clamp(16.0, 235.0) as u8;
+            let uv = (128.0 - 0.101 * r - 0.339 * g + 0.439 * b).clamp(16.0, 240.0) as u8;
+            let vv = (128.0 + 0.439 * r - 0.399 * g - 0.040 * b).clamp(16.0, 240.0) as u8;
+            yuva.push([yv, uv, vv, a]);
+        }
+    }
+    WatermarkStamp { w: w as usize, h: h as usize, yuva }
+}
+
+unsafe fn blend_watermark_on_nv12_sample(
+    sample: &IMFSample,
+    fw: u32,
+    fh: u32,
+    stamp: &WatermarkStamp,
+    corner: WatermarkCorner,
+) {
+    let Ok(buf) = sample.ConvertToContiguousBuffer() else { return };
+    let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+    if buf.Lock(&mut p, None, Some(&mut len)).is_err() {
+        return;
+    }
+    let w = fw as usize;
+    let h = fh as usize;
+    let y_size = w * h;
+    if (len as usize) >= y_size + y_size / 2 {
+        let data = std::slice::from_raw_parts_mut(p, len as usize);
+        let pad = 18usize;
+        let ox = match corner {
+            WatermarkCorner::TopLeft | WatermarkCorner::BottomLeft => pad,
+            WatermarkCorner::TopRight | WatermarkCorner::BottomRight => w.saturating_sub(stamp.w + pad),
+        };
+        let oy = match corner {
+            WatermarkCorner::TopLeft | WatermarkCorner::TopRight => pad,
+            WatermarkCorner::BottomLeft | WatermarkCorner::BottomRight => h.saturating_sub(stamp.h + pad),
+        };
+        let (y_plane, uv_plane) = data.split_at_mut(y_size);
+        for sy in 0..stamp.h {
+            let dy = oy + sy;
+            if dy >= h {
+                break;
+            }
+            for sx in 0..stamp.w {
+                let dx = ox + sx;
+                if dx >= w {
+                    break;
+                }
+                let [yv, uv, vv, a] = stamp.yuva[sy * stamp.w + sx];
+                if a == 0 {
+                    continue;
+                }
+                let ai = a as u16;
+                let inv = 255 - ai;
+                let yi = dy * w + dx;
+                y_plane[yi] = ((y_plane[yi] as u16 * inv + yv as u16 * ai) / 255) as u8;
+                if (dy & 1) == 0 && (dx & 1) == 0 {
+                    let uvi = (dy / 2) * w + (dx & !1);
+                    if uvi + 1 < uv_plane.len() {
+                        uv_plane[uvi] = ((uv_plane[uvi] as u16 * inv + uv as u16 * ai) / 255) as u8;
+                        uv_plane[uvi + 1] = ((uv_plane[uvi + 1] as u16 * inv + vv as u16 * ai) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let _ = buf.Unlock();
 }
 
 #[cfg(test)]
@@ -302,5 +830,19 @@ mod tests {
         // Jamais au-dessus de la source.
         assert_eq!(plan(100_000_000, 10.0, 720, 60).height, 720);
         assert_eq!((snap_fps(59.3), snap_fps(29.97), snap_fps(37.0)), (60, 30, 37));
+    }
+
+    #[test]
+    fn mixes_and_resamples_audio() {
+        let a = vec![10_000i16, -10_000, 20_000, -20_000];
+        let b = vec![5_000i16, 5_000, 20_000, -20_000];
+        let m = mix_pcm_tracks(&a, 100, &b, 50);
+        assert_eq!(m, vec![12_500, -7_500, 30_000, -30_000]);
+        // Slow-mo 0.5x doubles frame count
+        let slow = resample_pcm_speed(&a, 0.5);
+        assert_eq!(slow.len(), 8);
+        // 2x halves frame count
+        let fast = resample_pcm_speed(&[100, 100, 200, 200, 300, 300, 400, 400], 2.0);
+        assert_eq!(fast.len(), 4);
     }
 }

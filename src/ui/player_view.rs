@@ -50,8 +50,20 @@ pub struct PlayerView {
     compressing: Option<(Receiver<CompressResult>, Progress, Arc<AtomicBool>)>,
     /// Export GIF animé en cours : résultat + avancement + annulation.
     gif_exporting: Option<(Receiver<CompressResult>, Progress, Arc<AtomicBool>)>,
+    /// Export édité (vitesse, balance jeu/micro, watermark) en cours.
+    edit_exporting: Option<(Receiver<CompressResult>, Progress, Arc<AtomicBool>)>,
+    /// Capture PNG d'une frame en cours.
+    frame_saving: Option<Receiver<anyhow::Result<(PathBuf, u32, u32)>>>,
     /// Upload par lien en cours : résultat + avancement + annulation.
     uploading: Option<(Receiver<anyhow::Result<crate::sys::upload::UploadResult>>, Progress, Arc<AtomicBool>)>,
+    /// Panneau d'édition avancée (vitesse, balance jeu/micro, filigrane).
+    edit_open: bool,
+    speed: f64,
+    edit_game_vol: u32,
+    edit_mic_vol: u32,
+    watermark_text: String,
+    watermark_corner: crate::sys::transcode::WatermarkCorner,
+    watermark_opacity: f32,
     favorite: bool,
     /// Analyse timeline en arrière-plan (pellicule + forme d'onde + détection 2e piste audio).
     timeline_rx: Option<Receiver<crate::sys::thumb::TimelineData>>,
@@ -110,7 +122,16 @@ impl PlayerView {
             confirm_delete: false,
             compressing: None,
             gif_exporting: None,
+            edit_exporting: None,
+            frame_saving: None,
             uploading: None,
+            edit_open: false,
+            speed: 1.0,
+            edit_game_vol: 100,
+            edit_mic_vol: 100,
+            watermark_text: String::new(),
+            watermark_corner: crate::sys::transcode::WatermarkCorner::BottomRight,
+            watermark_opacity: 0.85,
             favorite,
             timeline_rx: Some(rx),
             filmstrip: Vec::new(),
@@ -213,6 +234,92 @@ impl PlayerView {
         });
         if spawn.is_ok() {
             self.uploading = Some((rx, progress, cancel));
+        }
+    }
+
+    /// Capture l'image exacte à `pos` en PNG pleine résolution et la copie.
+    fn save_current_frame(&mut self, pos: f64) {
+        if self.frame_saving.is_some() {
+            return;
+        }
+        let src = self.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = std::thread::Builder::new().name("clipr-frame-png".into()).spawn(move || {
+            let r = (|| {
+                let _com = crate::sys::com::ComGuard::init_mta()?;
+                let _mf = crate::sys::com::MfGuard::start()?;
+                let sec = pos.max(0.0);
+                let tag = format!("frame_{:02}-{:02}", (sec / 60.0) as u32, (sec % 60.0) as u32);
+                let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+                let dir = src.parent().unwrap_or(std::path::Path::new("."));
+                let mut dst = dir.join(format!("{stem}_{tag}.png"));
+                let mut i = 2;
+                while dst.exists() {
+                    dst = dir.join(format!("{stem}_{tag}_{i}.png"));
+                    i += 1;
+                }
+                let (w, h) = crate::sys::player::save_frame_png(&src, sec, &dst)?;
+                Ok((dst, w, h))
+            })();
+            let _ = tx.send(r);
+        });
+        if spawn.is_ok() {
+            self.frame_saving = Some(rx);
+        }
+    }
+
+    /// Lance l'export édité (vitesse, balance Jeu/Micro, watermark, multi-trim).
+    fn start_edit_export(&mut self, duration: f64) {
+        if self.edit_exporting.is_some() {
+            return;
+        }
+        let src = self.path.clone();
+        let segments = match self.trim {
+            Some((a, b)) => crate::trim::kept_segments(a, b, &self.cuts),
+            None => vec![(0.0, duration.max(0.1))],
+        };
+        let watermark = (!self.watermark_text.trim().is_empty()).then(|| crate::sys::transcode::Watermark {
+            text: self.watermark_text.trim().to_string(),
+            corner: self.watermark_corner,
+            opacity: self.watermark_opacity,
+        });
+        let edit = crate::sys::transcode::EditExport {
+            segments,
+            speed: self.speed,
+            game_volume: self.edit_game_vol,
+            mic_volume: self.edit_mic_vol,
+            use_separate_mix: self.has_game_track,
+            watermark,
+        };
+        let progress = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p2, c2) = (progress.clone(), cancel.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = std::thread::Builder::new().name("clipr-edit-export".into()).spawn(move || {
+            let r = (|| {
+                let _com = crate::sys::com::ComGuard::init_mta()?;
+                let _mf = crate::sys::com::MfGuard::start()?;
+                let dst = crate::trim::output_path_with_suffix(&src, "edit");
+                let st = crate::sys::transcode::export_edited(&src, &dst, &edit, &|f| {
+                    p2.store(f.to_bits(), Ordering::Relaxed);
+                    !c2.load(Ordering::Relaxed)
+                })?;
+                Ok((dst, st.bytes))
+            })();
+            let _ = tx.send(r);
+        });
+        if spawn.is_ok() {
+            self.edit_exporting = Some((rx, progress, cancel));
+        }
+    }
+
+    fn step_frame(&mut self, dir: f64, pos: f64, duration: f64) {
+        if let Some(p) = &self.player {
+            p.pause();
+            let next = (pos + dir / 60.0).clamp(0.0, duration);
+            p.seek(next);
+            self.last_seek = next;
+            self.last_interaction = Instant::now();
         }
     }
 
@@ -413,11 +520,13 @@ impl PlayerView {
         }
 
         // --- Scène vidéo encadrée
-        let controls_h = if self.trim.is_some() {
-            if self.cuts.is_empty() { 196.0 } else { 226.0 }
-        } else {
-            150.0
-        };
+        let mut controls_h = 150.0;
+        if self.trim.is_some() {
+            controls_h += if self.cuts.is_empty() { 46.0 } else { 76.0 };
+        }
+        if self.edit_open {
+            controls_h += 106.0;
+        }
         let video_rect = {
             let avail = ui.available_size();
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail.x, (avail.y - controls_h).max(140.0)), Sense::click());
@@ -469,6 +578,33 @@ impl PlayerView {
             if let Some(t) = &self.tex {
                 let r = egui::Rect::from_center_size(video_rect.center(), disp);
                 egui::Image::new((t.id(), disp)).corner_radius(CornerRadius::same(10)).paint_at(ui, r);
+                // Aperçu temps réel du filigrane texte sur la vidéo.
+                let wm = self.watermark_text.trim();
+                if !wm.is_empty() {
+                    let alpha = (self.watermark_opacity.clamp(0.15, 1.0) * 215.0) as u8;
+                    let galley = ui.painter().layout_no_wrap(
+                        wm.to_string(),
+                        egui::FontId::proportional(14.5),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha.max(90)),
+                    );
+                    let pad = 14.0;
+                    let box_sz = galley.size() + egui::vec2(18.0, 10.0);
+                    let pos_wm = match self.watermark_corner {
+                        crate::sys::transcode::WatermarkCorner::TopLeft => r.left_top() + egui::vec2(pad, pad),
+                        crate::sys::transcode::WatermarkCorner::TopRight => {
+                            egui::pos2(r.right() - pad - box_sz.x, r.top() + pad)
+                        }
+                        crate::sys::transcode::WatermarkCorner::BottomLeft => {
+                            egui::pos2(r.left() + pad, r.bottom() - pad - box_sz.y)
+                        }
+                        crate::sys::transcode::WatermarkCorner::BottomRight => {
+                            egui::pos2(r.right() - pad - box_sz.x, r.bottom() - pad - box_sz.y)
+                        }
+                    };
+                    let wrect = egui::Rect::from_min_size(pos_wm, box_sz);
+                    ui.painter().rect_filled(wrect, CornerRadius::same(7), Color32::from_rgba_unmultiplied(12, 12, 16, alpha));
+                    ui.painter().galley(wrect.min + egui::vec2(9.0, 5.0), galley, Color32::WHITE);
+                }
             }
             if !playing && self.tex.is_some() {
                 // Bouton lecture monochrome centré quand en pause.
@@ -488,6 +624,13 @@ impl PlayerView {
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("<|").small().color(TEXT)).min_size(egui::vec2(28.0, 28.0)))
+                        .on_hover_text("Previous frame (,)")
+                        .clicked()
+                    {
+                        self.step_frame(-1.0, pos, duration);
+                    }
                     let icon = if playing { "⏸" } else { "▶" };
                     if ui
                         .add(egui::Button::new(RichText::new(icon).size(16.0).color(Color32::WHITE)).min_size(egui::vec2(42.0, 30.0)))
@@ -497,11 +640,46 @@ impl PlayerView {
                             p.toggle();
                         }
                     }
+                    if ui
+                        .add(egui::Button::new(RichText::new("|>").small().color(TEXT)).min_size(egui::vec2(28.0, 28.0)))
+                        .on_hover_text("Next frame (.)")
+                        .clicked()
+                    {
+                        self.step_frame(1.0, pos, duration);
+                    }
                     ui.label(
                         RichText::new(format!("{}  /  {}", fmt_time_precise(pos), fmt_time_precise(duration)))
                             .monospace()
                             .color(Color32::WHITE),
                     );
+                    let speed_label = format!("{:.2}×", self.speed).trim_end_matches('0').trim_end_matches('.').to_string()
+                        + if (self.speed - self.speed.round()).abs() < 0.01 { "×" } else { "" };
+                    let speed_display = if (self.speed - 1.0).abs() < 0.01 {
+                        "1×".to_string()
+                    } else {
+                        speed_label
+                    };
+                    egui::ComboBox::from_id_salt("playback_speed")
+                        .selected_text(speed_display)
+                        .width(62.0)
+                        .show_ui(ui, |ui| {
+                            for &r in &[0.25f64, 0.5, 0.75, 1.0, 1.5, 2.0] {
+                                let lbl = if (r - 1.0).abs() < 0.01 { "1×".into() } else { format!("{r}×") };
+                                if ui.selectable_value(&mut self.speed, r, lbl).changed() {
+                                    if let Some(p) = &self.player {
+                                        p.set_playback_rate(r);
+                                    }
+                                }
+                            }
+                        });
+                    let saving_frame = self.frame_saving.is_some();
+                    if ui
+                        .add_enabled(!saving_frame, egui::Button::new(if saving_frame { "Saving…" } else { "Save frame" }))
+                        .on_hover_text("Save current frame as a full-resolution PNG & copy to clipboard")
+                        .clicked()
+                    {
+                        self.save_current_frame(pos);
+                    }
                     if self.has_game_track || self.has_mic_track {
                         ui.add_space(8.0);
                         let label = if self.has_game_track { "Game + Mic tracks" } else { "2 audio tracks" };
@@ -534,6 +712,15 @@ impl PlayerView {
                             }
                         }
                         ui.add_space(10.0);
+                        let edit_btn = egui::Button::new(RichText::new("Edit").color(if self.edit_open { Color32::WHITE } else { TEXT }))
+                            .stroke(if self.edit_open { Stroke::new(1.3, ACCENT) } else { Stroke::new(1.0, BORDER) });
+                        if ui
+                            .add(edit_btn)
+                            .on_hover_text("Speed / Slow-mo, Game & Mic volume mix, and Text watermark")
+                            .clicked()
+                        {
+                            self.edit_open = !self.edit_open;
+                        }
                         let trimming = self.trim.is_some();
                         let trim_btn = egui::Button::new(RichText::new("✂  Trim").color(if trimming { Color32::WHITE } else { TEXT }))
                             .stroke(if trimming { Stroke::new(1.3, ACCENT) } else { Stroke::new(1.0, BORDER) });
@@ -659,6 +846,86 @@ impl PlayerView {
                         }
                     }
                 }
+
+                if self.edit_open {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Speed:").small().color(MUTED));
+                        for &r in &[0.25f64, 0.5, 0.75, 1.0, 1.5, 2.0] {
+                            let sel = (self.speed - r).abs() < 0.01;
+                            let lbl = if (r - 1.0).abs() < 0.01 { "1×".into() } else { format!("{r}×") };
+                            let btn = egui::Button::new(RichText::new(lbl).small().color(if sel { Color32::WHITE } else { MUTED }))
+                                .stroke(if sel { Stroke::new(1.3, ACCENT) } else { Stroke::new(1.0, BORDER) });
+                            if ui.add(btn).clicked() {
+                                self.speed = r;
+                                if let Some(p) = &self.player {
+                                    p.set_playback_rate(r);
+                                }
+                            }
+                        }
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(if self.has_game_track { "Game vol:" } else { "Audio vol:" }).small().color(MUTED));
+                        ui.add(egui::Slider::new(&mut self.edit_game_vol, 0..=200).step_by(5.0).suffix("%"));
+                        ui.add_space(8.0);
+                        ui.add_enabled_ui(self.has_game_track, |ui| {
+                            ui.label(RichText::new("Mic vol:").small().color(MUTED));
+                            ui.add(egui::Slider::new(&mut self.edit_mic_vol, 0..=300).step_by(5.0).suffix("%"));
+                        })
+                        .response
+                        .on_disabled_hover_text("Enable 'Separate Game & Mic tracks' in Settings → Audio to adjust Mic independently");
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Watermark:").small().color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.watermark_text)
+                                .hint_text("Optional text / handle overlay…")
+                                .desired_width(210.0),
+                        );
+                        egui::ComboBox::from_id_salt("wm_corner")
+                            .selected_text(self.watermark_corner.label())
+                            .width(105.0)
+                            .show_ui(ui, |ui| {
+                                for c in [
+                                    crate::sys::transcode::WatermarkCorner::TopLeft,
+                                    crate::sys::transcode::WatermarkCorner::TopRight,
+                                    crate::sys::transcode::WatermarkCorner::BottomLeft,
+                                    crate::sys::transcode::WatermarkCorner::BottomRight,
+                                ] {
+                                    ui.selectable_value(&mut self.watermark_corner, c, c.label());
+                                }
+                            });
+                        ui.label(RichText::new("Opacity:").small().color(MUTED));
+                        ui.add(egui::Slider::new(&mut self.watermark_opacity, 0.2..=1.0).show_value(false));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            match &self.edit_exporting {
+                                Some((_, p, cancel)) => {
+                                    let pct = f32::from_bits(p.load(Ordering::Relaxed)) * 100.0;
+                                    let stopping = cancel.load(Ordering::Relaxed);
+                                    let label = if stopping {
+                                        "Cancelling…".to_string()
+                                    } else {
+                                        format!("×  Exporting… {pct:.0}%")
+                                    };
+                                    if ui.add_enabled(!stopping, egui::Button::new(label)).clicked() {
+                                        cancel.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                None => {
+                                    if ui
+                                        .add(style::primary("Export edited"))
+                                        .on_hover_text("Re-encodes with speed, Game/Mic volume mix, watermark & trim, then copies")
+                                        .clicked()
+                                    {
+                                        self.start_edit_export(duration);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
             });
         if let Some((rx, _, cancel)) = &self.compressing {
             let cancelled = cancel.load(Ordering::Relaxed);
@@ -715,6 +982,42 @@ impl PlayerView {
                 }
             }
         }
+        if let Some((rx, _, cancel)) = &self.edit_exporting {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            if let Ok(r) = rx.try_recv() {
+                self.edit_exporting = None;
+                match r {
+                    Ok((dst, bytes)) => {
+                        let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        match crate::sys::shell::copy_file_to_clipboard(&dst) {
+                            Ok(()) => toasts.ok(format!("{name} ({:.1} MB) copied — Ctrl+V in Discord", bytes as f64 / 1e6)),
+                            Err(_) => toasts.ok(format!("{name} ({:.1} MB) saved", bytes as f64 / 1e6)),
+                        }
+                        action = Action::LibraryChanged;
+                    }
+                    Err(_) if cancelled => toasts.ok("Edited export cancelled"),
+                    Err(e) => toasts.err(format!("Edited export failed: {e:#}")),
+                }
+            }
+        }
+        if let Some(rx) = &self.frame_saving {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            if let Ok(r) = rx.try_recv() {
+                self.frame_saving = None;
+                match r {
+                    Ok((dst, w, h)) => {
+                        let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        match crate::sys::shell::copy_file_to_clipboard(&dst) {
+                            Ok(()) => toasts.ok(format!("{name} ({w}×{h}) copied")),
+                            Err(_) => toasts.ok(format!("{name} ({w}×{h}) saved")),
+                        }
+                        action = Action::LibraryChanged;
+                    }
+                    Err(e) => toasts.err(format!("Save frame failed: {e:#}")),
+                }
+            }
+        }
         if let Some(rx) = &self.exporting {
             if let Ok(r) = rx.try_recv() {
                 self.exporting = None;
@@ -736,11 +1039,13 @@ impl PlayerView {
 
         // --- Raccourcis clavier (hors saisie de texte)
         if self.rename.is_none() && !self.confirm_delete && !ui.ctx().egui_wants_keyboard_input() {
-            let (space, left, right, i, o, x, esc, del, fav, copy) = ui.input(|inp| {
+            let (space, left, right, comma, period, i, o, x, esc, del, fav, copy) = ui.input(|inp| {
                 (
                     inp.key_pressed(Key::Space) || inp.key_pressed(Key::K),
                     inp.key_pressed(Key::ArrowLeft) || inp.key_pressed(Key::J),
                     inp.key_pressed(Key::ArrowRight) || inp.key_pressed(Key::L),
+                    inp.key_pressed(Key::Comma),
+                    inp.key_pressed(Key::Period),
                     inp.key_pressed(Key::I),
                     inp.key_pressed(Key::O),
                     inp.key_pressed(Key::X),
@@ -766,6 +1071,12 @@ impl PlayerView {
                 let t = (pos + if right { 5.0 } else { -5.0 }).clamp(0.0, duration);
                 self.last_seek = -1.0;
                 self.seek(t);
+            }
+            if comma {
+                self.step_frame(-1.0, pos, duration);
+            }
+            if period {
+                self.step_frame(1.0, pos, duration);
             }
             if i || o {
                 let (a, b) = self.trim.unwrap_or((0.0, duration));

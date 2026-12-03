@@ -223,6 +223,167 @@ pub fn write_mp4(path: &Path, snap: &Snapshot, vt: &VideoTrack, at: Option<&Audi
     })
 }
 
+/// Variante streaming sur disque pour les enregistrements de session longue :
+/// construit `moov` depuis les index compacts puis copie chaque échantillon
+/// directement du fichier spool vers `mdat` sans garder la vidéo en RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn write_mp4_from_spool(
+    spool_path: &Path,
+    path: &Path,
+    first_key_data: &[u8],
+    video: &[crate::session::SpoolEntry],
+    audio: &[crate::session::SpoolEntry],
+    game: &[crate::session::SpoolEntry],
+    mic: &[crate::session::SpoolEntry],
+    vt: &VideoTrack,
+    at: Option<&AudioTrack>,
+) -> Result<MuxStats> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    anyhow::ensure!(!video.is_empty(), "aucune vidéo enregistrée dans la session");
+    let vcfg = match vt.codec {
+        VideoCodec::H264 => {
+            let (sps, pps) = avc::param_sets(first_key_data).context("SPS/PPS H.264 absents")?;
+            VideoConfigBox::Avc(avc::avcc_record(&sps, &pps))
+        }
+        VideoCodec::Hevc => {
+            let (vps, sps, pps) = avc::hevc_param_sets(first_key_data).context("VPS/SPS/PPS HEVC absents")?;
+            VideoConfigBox::Hevc(avc::hvcc_record(&vps, &sps, &pps))
+        }
+        VideoCodec::Av1 => {
+            let seq = avc::av1_sequence_header(first_key_data).context("Sequence Header AV1 absent")?;
+            VideoConfigBox::Av1(avc::av1c_record(&seq))
+        }
+    };
+    let base = video[0].pts;
+    let empty_pkts: [Packet; 0] = [];
+    let dummy_keys: Vec<Packet> = video
+        .iter()
+        .map(|e| Packet { data: std::sync::Arc::from(&[][..]), pts: e.pts, duration: e.duration, key: e.key })
+        .collect();
+
+    let vstarts: Vec<i64> = video.iter().map(|e| e.pts - base).collect();
+    let mut vdur = Vec::with_capacity(video.len());
+    for (i, e) in video.iter().enumerate() {
+        let a = rescale(vstarts[i], VIDEO_TS);
+        let b = match video.get(i + 1) {
+            Some(n) => rescale(n.pts - base, VIDEO_TS),
+            None => a + rescale(e.duration.max(1), VIDEO_TS),
+        };
+        vdur.push((b - a).max(1) as u32);
+    }
+    let mut vtrack = Track {
+        packets: &dummy_keys,
+        sizes: video.iter().map(|e| e.mp4_size).collect(),
+        durations: vdur,
+        starts: vstarts,
+        offsets: vec![0; video.len()],
+        co64: false,
+        role: AudioRole::Main,
+    };
+    let video_len_ts: u64 = vtrack.durations.iter().map(|&d| d as u64).sum();
+
+    let mut asrc: Vec<&[crate::session::SpoolEntry]> = Vec::new();
+    let mut atracks: Vec<Track> = Vec::new();
+    if at.is_some() {
+        for (entries, role) in [(audio, AudioRole::Main), (game, AudioRole::GameOnly), (mic, AudioRole::MicOnly)] {
+            if !entries.is_empty() {
+                asrc.push(entries);
+                atracks.push(Track {
+                    packets: &empty_pkts,
+                    sizes: entries.iter().map(|e| e.mp4_size).collect(),
+                    durations: vec![1024; entries.len()],
+                    starts: entries.iter().map(|e| e.pts - base).collect(),
+                    offsets: vec![0; entries.len()],
+                    co64: false,
+                    role,
+                });
+            }
+        }
+    }
+
+    let payload: u64 = vtrack.sizes.iter().map(|&s| s as u64).sum::<u64>()
+        + atracks.iter().map(|a| a.sizes.iter().map(|&s| s as u64).sum::<u64>()).sum::<u64>();
+    let co64 = payload > (u32::MAX as u64) - (64 << 20);
+    vtrack.co64 = co64;
+    for a in &mut atracks {
+        a.co64 = co64;
+    }
+
+    // Interleave basé sur les longueurs de `sizes` (car `atracks[k].packets` est vide).
+    let order = {
+        let mut lens = vec![vtrack.sizes.len()];
+        lens.extend(atracks.iter().map(|t| t.sizes.len()));
+        let total: usize = lens.iter().sum();
+        let mut next = vec![0usize; lens.len()];
+        let mut out = Vec::with_capacity(total);
+        while out.len() < total {
+            let t = (0..lens.len())
+                .filter(|&t| next[t] < lens[t])
+                .min_by_key(|&t| {
+                    let s = if t == 0 { vtrack.starts[next[t]] } else { atracks[t - 1].starts[next[t]] };
+                    (s, t)
+                })
+                .unwrap_or(0);
+            out.push((t, next[t]));
+            next[t] += 1;
+        }
+        out
+    };
+
+    let ftyp = ftyp_box(vt.codec);
+    let head_len = |moov_len: usize| (ftyp.len() + moov_len + 16) as u64;
+    let build = |v: &Track, a: &[Track]| moov_box(v, a, vt, at, &vcfg, 0, video_len_ts);
+    assign_offsets(&order, &mut vtrack, &mut atracks, 0);
+    let moov_len = build(&vtrack, &atracks).len();
+    assign_offsets(&order, &mut vtrack, &mut atracks, head_len(moov_len));
+    let moov = build(&vtrack, &atracks);
+    debug_assert_eq!(moov.len(), moov_len);
+
+    let tmp = path.with_extension("mp4.part");
+    let written = (|| -> Result<()> {
+        let mut src_file = File::open(spool_path).context("relecture du spool")?;
+        let out_file = File::create(&tmp).with_context(|| format!("création de {}", tmp.display()))?;
+        let mut w = BufWriter::with_capacity(1 << 20, out_file);
+        w.write_all(&ftyp)?;
+        w.write_all(&moov)?;
+        w.write_all(&1u32.to_be_bytes())?;
+        w.write_all(b"mdat")?;
+        w.write_all(&(16 + payload).to_be_bytes())?;
+
+        let mut buf: Vec<u8> = Vec::new();
+        for &(t, i) in &order {
+            let e = if t == 0 { &video[i] } else { &asrc[t - 1][i] };
+            src_file.seek(SeekFrom::Start(e.file_offset))?;
+            buf.resize(e.raw_len as usize, 0);
+            src_file.read_exact(&mut buf)?;
+            match t {
+                0 => match vt.codec {
+                    VideoCodec::H264 => avc::write_avcc(&buf, &mut w)?,
+                    VideoCodec::Hevc => avc::write_hvcc(&buf, &mut w)?,
+                    VideoCodec::Av1 => w.write_all(&buf)?,
+                },
+                _ => w.write_all(&buf)?,
+            }
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path).with_context(|| format!("renommage vers {}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    Ok(MuxStats {
+        video_frames: video.len(),
+        audio_frames: asrc.first().map_or(0, |a| a.len()),
+        duration_s: video_len_ts as f64 / VIDEO_TS as f64,
+        bytes: head_len(moov_len) + payload,
+    })
+}
+
 /// Fusion chronologique des pistes : (piste, index), piste 0 = vidéo.
 fn interleave(v: &Track, a: &[Track]) -> Vec<(usize, usize)> {
     let tracks: Vec<&Track> = std::iter::once(v).chain(a.iter()).collect();

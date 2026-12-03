@@ -85,6 +85,8 @@ pub struct Config {
     pub screenshot_hotkey: String,
     /// Raccourci activer/couper le micro (vide = aucun).
     pub mic_hotkey: String,
+    /// Raccourci démarrer/arrêter un enregistrement continu (session complète, vide = aucun).
+    pub record_hotkey: String,
     /// Dossier de sortie des clips.
     pub output_dir: PathBuf,
     /// Capturer le son du système (loopback).
@@ -117,6 +119,9 @@ pub struct Config {
     pub mic_device: String,
     /// Capturer uniquement l'audio du jeu au premier plan (Windows 11 Process Loopback).
     pub game_audio_only: bool,
+    /// Applications supplémentaires à inclure en mode « audio du jeu uniquement »
+    /// (ex. `["Discord", "TeamSpeak"]`), chacune via Windows 11 Process Loopback.
+    pub extra_audio_apps: Vec<String>,
     /// Démarrer/mettre en pause le replay automatiquement quand un jeu tourne.
     pub auto_record_games: bool,
     /// Capturer uniquement la fenêtre du jeu (masque le bureau et les Alt-Tab).
@@ -147,6 +152,7 @@ impl Default for Config {
             hotkey: "Alt+F10".into(),
             screenshot_hotkey: "Alt+F11".into(),
             mic_hotkey: String::new(),
+            record_hotkey: String::new(),
             output_dir: crate::paths::default_output_dir(),
             system_audio: true,
             microphone: false,
@@ -162,6 +168,7 @@ impl Default for Config {
             audio_output_device: String::new(),
             mic_device: String::new(),
             game_audio_only: false,
+            extra_audio_apps: Vec::new(),
             auto_record_games: false,
             game_window_capture: false,
             overlay_notifications: true,
@@ -176,7 +183,7 @@ impl Default for Config {
 }
 
 const HEADER: &str = "# Clipr configuration — edit then restart Clipr (or use \"Reload config\").\n\
-# fps: 30 or 60 | buffer_seconds: 5-300 | audio_bitrate_kbps: 96, 128, 160 or 192\n\n";
+# fps: 30, 60 or 120 | buffer_seconds: 5-300 | audio_bitrate_kbps: 96, 128, 160 or 192\n\n";
 
 impl Config {
     pub fn path(app_dir: &Path) -> PathBuf {
@@ -219,7 +226,13 @@ impl Config {
 
     fn sanitized(mut self) -> Self {
         self.buffer_seconds = self.buffer_seconds.clamp(5, 300);
-        self.fps = if self.fps <= 30 { 30 } else { 60 };
+        self.fps = if self.fps <= 30 {
+            30
+        } else if self.fps <= 60 {
+            60
+        } else {
+            120
+        };
         self.video_bitrate_kbps = self.video_bitrate_kbps.clamp(1_000, 50_000);
         if self.output_height != 0 {
             self.output_height = self.output_height.clamp(240, 2160);
@@ -242,6 +255,14 @@ impl Config {
         {
             tracing::warn!(hotkey = %self.mic_hotkey, "raccourci du micro déjà utilisé : désactivé");
             self.mic_hotkey.clear();
+        }
+        if !self.record_hotkey.is_empty()
+            && (same_hotkey(&self.record_hotkey, &self.hotkey)
+                || same_hotkey(&self.record_hotkey, &self.screenshot_hotkey)
+                || same_hotkey(&self.record_hotkey, &self.mic_hotkey))
+        {
+            tracing::warn!(hotkey = %self.record_hotkey, "raccourci d'enregistrement continu déjà utilisé : désactivé");
+            self.record_hotkey.clear();
         }
         self.system_volume = self.system_volume.min(300);
         self.mic_volume = self.mic_volume.min(300);

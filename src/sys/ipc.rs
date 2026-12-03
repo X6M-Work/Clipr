@@ -17,18 +17,22 @@ pub enum Cmd {
     TogglePause,
     SaveClip,
     ToggleMic,
+    ToggleRecord,
 }
 
-const CMDS: [(Cmd, PCWSTR); 5] = [
+const CMDS: [(Cmd, PCWSTR); 6] = [
     (Cmd::Quit, w!("Local\\Clipr.Quit")),
     (Cmd::Reload, w!("Local\\Clipr.Reload")),
     (Cmd::TogglePause, w!("Local\\Clipr.TogglePause")),
     (Cmd::SaveClip, w!("Local\\Clipr.SaveClip")),
     (Cmd::ToggleMic, w!("Local\\Clipr.ToggleMic")),
+    (Cmd::ToggleRecord, w!("Local\\Clipr.ToggleRecord")),
 ];
 /// État « raccourci global refusé par Windows » (pris par une autre appli).
 const HOTKEY_FAILED: PCWSTR = w!("Local\\Clipr.HotkeyFailed");
 const PAUSED: PCWSTR = w!("Local\\Clipr.Paused");
+/// État « enregistrement de session complète en cours ».
+const RECORDING: PCWSTR = w!("Local\\Clipr.Recording");
 /// Interface → « ouvre le dernier clip » (demandé depuis l'icône).
 #[cfg(not(test))]
 const UI_OPEN_LATEST: PCWSTR = w!("Local\\Clipr.UiOpenLatest");
@@ -41,6 +45,7 @@ const INSTANCE: PCWSTR = w!("Local\\Clipr.SingleInstance");
 pub struct Server {
     cmds: Vec<(Cmd, HANDLE)>,
     paused: HANDLE,
+    recording: HANDLE,
     hotkey_failed: HANDLE,
 }
 
@@ -53,8 +58,9 @@ impl Server {
                 cmds.push((c, CreateEventW(None, false, false, name)?)); // auto-reset
             }
             let paused = CreateEventW(None, true, false, PAUSED)?; // manuel = état
+            let recording = CreateEventW(None, true, false, RECORDING)?;
             let hotkey_failed = CreateEventW(None, true, false, HOTKEY_FAILED)?;
-            Ok(Self { cmds, paused, hotkey_failed })
+            Ok(Self { cmds, paused, recording, hotkey_failed })
         }
     }
 
@@ -78,6 +84,12 @@ impl Server {
         // SAFETY: handle valide.
         let _ = unsafe { if paused { SetEvent(self.paused) } else { ResetEvent(self.paused) } };
     }
+
+    /// Publie l'état « enregistrement de session complète » pour l'interface.
+    pub fn set_recording(&self, on: bool) {
+        // SAFETY: handle valide.
+        let _ = unsafe { if on { SetEvent(self.recording) } else { ResetEvent(self.recording) } };
+    }
 }
 
 impl Drop for Server {
@@ -88,6 +100,7 @@ impl Drop for Server {
                 let _ = CloseHandle(*h);
             }
             let _ = CloseHandle(self.paused);
+            let _ = CloseHandle(self.recording);
             let _ = CloseHandle(self.hotkey_failed);
         }
     }
@@ -157,6 +170,10 @@ pub fn recorder_running() -> bool {
 
 pub fn recorder_paused() -> bool {
     is_set(PAUSED)
+}
+
+pub fn recorder_recording() -> bool {
+    is_set(RECORDING)
 }
 
 /// Vrai si l'enregistreur n'a pas pu réserver son raccourci global.

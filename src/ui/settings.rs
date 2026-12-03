@@ -83,6 +83,9 @@ pub struct SettingsView {
     /// Périphériques audio actifs (sorties et micros).
     output_devices: Vec<crate::sys::wasapi::AudioDevice>,
     mic_devices: Vec<crate::sys::wasapi::AudioDevice>,
+    /// Applications ouvertes (pour le sélecteur multi-app audio).
+    running_apps: Vec<String>,
+    new_audio_app: String,
 }
 
 impl SettingsView {
@@ -100,6 +103,8 @@ impl SettingsView {
             hw_codecs: crate::sys::h264::available_hw_codecs(),
             output_devices: crate::sys::wasapi::list_devices(false),
             mic_devices: crate::sys::wasapi::list_devices(true),
+            running_apps: crate::sys::game::list_running_apps(),
+            new_audio_app: String::new(),
         }
     }
 
@@ -239,7 +244,7 @@ impl SettingsView {
                 ui.add(egui::Slider::new(&mut self.draft.buffer_seconds, 5..=300).suffix(" s"));
             });
             row(ui, "Frame rate", |ui| {
-                for fps in [30u32, 60] {
+                for fps in [30u32, 60, 120] {
                     if pill_choice(ui, self.draft.fps == fps, &format!("{fps} fps")) {
                         self.draft.fps = fps;
                     }
@@ -351,6 +356,7 @@ impl SettingsView {
                     if ui.small_button("Refresh devices").clicked() {
                         self.output_devices = crate::sys::wasapi::list_devices(false);
                         self.mic_devices = crate::sys::wasapi::list_devices(true);
+                        self.running_apps = crate::sys::game::list_running_apps();
                     }
                 });
             });
@@ -386,6 +392,61 @@ impl SettingsView {
                     "Game audio only (Windows 11 process loopback — excludes music & browser)",
                 ),
             );
+            if self.draft.system_audio && self.draft.game_audio_only {
+                ui.add_space(4.0);
+                row(ui, "Also include apps", |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let mut remove_idx = None;
+                            for (i, app) in self.draft.extra_audio_apps.iter().enumerate() {
+                                let chip = egui::Button::new(RichText::new(format!("{app}  ×")).small().color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(28, 28, 35))
+                                    .stroke(Stroke::new(1.0, BORDER_HOVER))
+                                    .corner_radius(CornerRadius::same(12));
+                                if ui.add(chip).clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            }
+                            if let Some(i) = remove_idx {
+                                self.draft.extra_audio_apps.remove(i);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("pick_extra_audio_app")
+                                .selected_text("Add running app…")
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for app in self.running_apps.clone() {
+                                        if !self.draft.extra_audio_apps.iter().any(|x| x.eq_ignore_ascii_case(&app))
+                                            && ui.selectable_label(false, &app).clicked()
+                                        {
+                                            self.draft.extra_audio_apps.push(app);
+                                        }
+                                    }
+                                });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_audio_app)
+                                    .hint_text("e.g. Discord")
+                                    .desired_width(130.0),
+                            );
+                            if ui.button("Add").clicked() {
+                                let clean = self.new_audio_app.trim().trim_end_matches(".exe").to_string();
+                                if !clean.is_empty()
+                                    && !self.draft.extra_audio_apps.iter().any(|x| x.eq_ignore_ascii_case(&clean))
+                                {
+                                    self.draft.extra_audio_apps.push(clean);
+                                }
+                                self.new_audio_app.clear();
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Include voice chat apps (e.g. Discord) alongside your game while keeping Spotify/browser out.")
+                                .small()
+                                .color(MUTED),
+                        );
+                    });
+                });
+            }
             row(ui, "System volume", |ui| {
                 ui.add_enabled(
                     self.draft.system_audio,
@@ -500,13 +561,19 @@ impl SettingsView {
                 CaptureEvent::Cancelled => self.capturing_hotkey = None,
                 CaptureEvent::Captured(h) => {
                     self.capturing_hotkey = None;
-                    let all = [&self.draft.hotkey, &self.draft.screenshot_hotkey, &self.draft.mic_hotkey];
+                    let all = [
+                        &self.draft.hotkey,
+                        &self.draft.screenshot_hotkey,
+                        &self.draft.mic_hotkey,
+                        &self.draft.record_hotkey,
+                    ];
                     let taken = all.iter().enumerate().any(|(i, k)| i != which as usize && **k == h);
                     match h.parse::<global_hotkey::hotkey::HotKey>() {
                         Ok(_) if taken => toasts.err(format!("{h} is already used by another Clipr hotkey")),
                         Ok(_) if which == 0 => self.draft.hotkey = h,
                         Ok(_) if which == 1 => self.draft.screenshot_hotkey = h,
-                        Ok(_) => self.draft.mic_hotkey = h,
+                        Ok(_) if which == 2 => self.draft.mic_hotkey = h,
+                        Ok(_) => self.draft.record_hotkey = h,
                         Err(e) => toasts.err(format!("Unsupported hotkey ({h}): {e}")),
                     }
                 }
@@ -521,12 +588,14 @@ impl SettingsView {
                 (0u8, "Save clip"),
                 (1u8, "Take screenshot (PNG)"),
                 (2u8, "Toggle microphone"),
+                (3u8, "Start / stop full recording"),
             ] {
                 row(ui, label, |ui| {
                     let current = match which {
                         0 => &self.draft.hotkey,
                         1 => &self.draft.screenshot_hotkey,
-                        _ => &self.draft.mic_hotkey,
+                        2 => &self.draft.mic_hotkey,
+                        _ => &self.draft.record_hotkey,
                     };
                     let active = self.capturing_hotkey == Some(which);
                     let text = if active {
@@ -556,10 +625,10 @@ impl SettingsView {
                         self.capturing_hotkey = None;
                     }
                     if which > 0 && self.capturing_hotkey.is_none() && !current.is_empty() && ui.button("Disable").clicked() {
-                        if which == 1 {
-                            self.draft.screenshot_hotkey.clear();
-                        } else {
-                            self.draft.mic_hotkey.clear();
+                        match which {
+                            1 => self.draft.screenshot_hotkey.clear(),
+                            2 => self.draft.mic_hotkey.clear(),
+                            _ => self.draft.record_hotkey.clear(),
                         }
                     }
                 });

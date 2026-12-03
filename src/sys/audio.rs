@@ -47,6 +47,8 @@ pub struct AudioConfig {
     pub mic_device: String,
     /// Capture uniquement l'audio du jeu ciblé (`target_pid`, Windows 11).
     pub game_audio_only: bool,
+    /// Applications additionnelles incluses via Process Loopback (ex. Discord).
+    pub extra_audio_apps: Vec<String>,
     /// Touche Push-to-Talk pour le micro (vide = micro ouvert en continu).
     pub mic_ptt_key: String,
 }
@@ -184,6 +186,8 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
     let mut cur_console_id: Option<String> = None;
     let mut cur_comm_id: Option<String> = None;
     let mut cur_mic_id: Option<String> = None;
+    let mut extra_sources: Vec<(u32, AudioSource)> = Vec::new();
+    let mut next_extra_scan = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
         timer.sleep_100ns(100_000); // 10 ms
@@ -318,6 +322,38 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                     stats.reopen.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+
+        // Multi-app Process Loopback : capture des apps additionnelles (ex. Discord)
+        // en parallèle du jeu actif lorsque `game_audio_only` est activé.
+        if cfg.system && cfg.game_audio_only && !cfg.extra_audio_apps.is_empty() {
+            if now_inst >= next_extra_scan {
+                next_extra_scan = now_inst + Duration::from_secs(2);
+                let mut want_pids = super::game::find_pids_by_exe_names(&cfg.extra_audio_apps);
+                if desired_pid != 0 {
+                    want_pids.retain(|&p| p != desired_pid);
+                }
+                extra_sources.retain(|(p, _)| want_pids.contains(p));
+                for pid in want_pids {
+                    if !extra_sources.iter().any(|(p, _)| *p == pid) {
+                        match AudioSource::open_process_loopback(pid) {
+                            Ok(s) => extra_sources.push((pid, s)),
+                            Err(e) => tracing::debug!(pid, "process loopback app additionnelle échoué : {e:#}"),
+                        }
+                    }
+                }
+            }
+            let sys_vol = volumes.system.load(Ordering::Relaxed);
+            extra_sources.retain_mut(|(pid, src)| {
+                let also = game_track.as_mut().map(|(m, _)| m);
+                match src.read_into(&mut mix, also, sys_vol, false, false) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::debug!(pid = *pid, "source audio additionnelle fermée : {e:#}");
+                        false
+                    }
+                }
+            });
         }
 
         let start = mix.start();

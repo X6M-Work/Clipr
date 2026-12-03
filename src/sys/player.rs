@@ -143,6 +143,15 @@ impl Player {
         let _ = unsafe { self.engine.SetVolume(v.clamp(0.0, 1.0)) };
     }
 
+    pub fn set_playback_rate(&self, rate: f64) {
+        let r = rate.clamp(0.25, 2.0);
+        // SAFETY: méthodes COM sans pointeur.
+        unsafe {
+            let _ = self.engine.SetDefaultPlaybackRate(r);
+            let _ = self.engine.SetPlaybackRate(r);
+        }
+    }
+
     pub fn video_size(&self) -> Option<(u32, u32)> {
         let (mut w, mut h) = (0u32, 0u32);
         // SAFETY: pointeurs de sortie valides.
@@ -244,5 +253,95 @@ impl Drop for Player {
     fn drop(&mut self) {
         // SAFETY: arrêt explicite du moteur (libère ses threads et le fichier).
         let _ = unsafe { self.engine.Shutdown() };
+    }
+}
+
+/// Décode l'image exacte (pleine résolution) à `pos_s` secondes et l'enregistre en PNG.
+pub fn save_frame_png(src: &std::path::Path, pos_s: f64, dst: &std::path::Path) -> Result<(u32, u32)> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Variant::VT_I8;
+
+    let target_ts = (pos_s.max(0.0) * 10_000_000.0) as i64;
+    // SAFETY: appels COM/MF séquentiels sur thread MTA ; buffers verrouillés/déverrouillés par paire.
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.context("attributs nuls")?;
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), &attrs).context("ouverture du clip")?;
+        let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(video, true)?;
+
+        let mt = MFCreateMediaType()?;
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(video, None, &mt).context("conversion RGB32")?;
+
+        if target_ts > 0 {
+            let mut pv = PROPVARIANT::default();
+            (*pv.Anonymous.Anonymous).vt = VT_I8;
+            (*pv.Anonymous.Anonymous).Anonymous.hVal = target_ts;
+            let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
+        }
+
+        let cur = reader.GetCurrentMediaType(video)?;
+        let size = cur.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (fw, fh) = ((size >> 32) as u32, size as u32);
+        let top_down = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(true, |s| (s as i32) > 0);
+
+        let mut chosen: Option<IMFSample> = None;
+        for _ in 0..180 {
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample = None;
+            reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            if let Some(s) = sample {
+                chosen = Some(s);
+                if ts + 100_000 >= target_ts {
+                    break;
+                }
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+        }
+        let sample = chosen.context("aucune image décodée")?;
+        let buf = sample.ConvertToContiguousBuffer()?;
+        let mut bgra = vec![0u8; (fw * fh * 4) as usize];
+        let stride = fw as usize * 4;
+        match buf.cast::<IMF2DBuffer>() {
+            Ok(b2) => {
+                let (mut p0, mut pitch) = (std::ptr::null_mut(), 0i32);
+                b2.Lock2D(&mut p0, &mut pitch)?;
+                for y in 0..fh as usize {
+                    let row = std::slice::from_raw_parts(p0.offset(y as isize * pitch as isize), stride);
+                    let out = &mut bgra[y * stride..(y + 1) * stride];
+                    out.copy_from_slice(row);
+                    for px in out.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                b2.Unlock2D()?;
+            }
+            Err(_) => {
+                let (mut p, mut len) = (std::ptr::null_mut(), 0u32);
+                buf.Lock(&mut p, None, Some(&mut len))?;
+                anyhow::ensure!(len as usize >= stride * fh as usize, "buffer RGB32 trop petit");
+                for y in 0..fh as usize {
+                    let line = if top_down { y } else { fh as usize - 1 - y };
+                    let row = std::slice::from_raw_parts(p.add(line * stride), stride);
+                    let out = &mut bgra[y * stride..(y + 1) * stride];
+                    out.copy_from_slice(row);
+                    for px in out.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                buf.Unlock()?;
+            }
+        }
+        super::screenshot::encode_png(&bgra, fw, fh, dst)?;
+        Ok((fw, fh))
     }
 }

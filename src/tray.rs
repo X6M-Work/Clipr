@@ -11,6 +11,7 @@ pub enum TrayAction {
     OpenUi,
     OpenLatest,
     SaveClip,
+    ToggleRecord,
     Screenshot,
     TogglePause,
     ToggleMic,
@@ -24,6 +25,7 @@ pub struct Tray {
     open: MenuItem,
     latest: MenuItem,
     save: MenuItem,
+    record: MenuItem,
     shot: MenuItem,
     pause: MenuItem,
     mic: CheckMenuItem,
@@ -39,6 +41,7 @@ impl Tray {
         let open = MenuItem::new("Open Clipr", true, None);
         let latest = MenuItem::new("Play latest clip", true, None);
         let save = MenuItem::new(format!("Save clip\t{hotkey}"), true, None);
+        let record = MenuItem::new("Start full recording", true, None);
         let shot = MenuItem::new("Take screenshot", true, None);
         let pause = MenuItem::new("Pause recording", true, None);
         let mic = CheckMenuItem::new("Microphone", true, mic, None);
@@ -51,6 +54,7 @@ impl Tray {
             &latest,
             &PredefinedMenuItem::separator(),
             &save,
+            &record,
             &shot,
             &pause,
             &mic,
@@ -69,7 +73,7 @@ impl Tray {
             .with_icon(icon_on.clone())
             .build()
             .context("create tray icon")?;
-        Ok(Self { icon, open, latest, save, shot, pause, mic, folder, reload, quit, icon_on, icon_off })
+        Ok(Self { icon, open, latest, save, record, shot, pause, mic, folder, reload, quit, icon_on, icon_off })
     }
 
     /// Updates tray icon, tooltip, and Pause/Resume label.
@@ -105,6 +109,15 @@ impl Tray {
         });
     }
 
+    pub fn set_record_state(&self, active: bool, hotkey: &str, available: bool) {
+        let base = if active { "Stop full recording" } else { "Start full recording" };
+        self.record.set_text(if hotkey.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}\t{}", hotkey_label(hotkey, available))
+        });
+    }
+
     pub fn poll(&self) -> Option<TrayAction> {
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
@@ -119,6 +132,8 @@ impl Tray {
             TrayAction::OpenLatest
         } else if id == self.save.id() {
             TrayAction::SaveClip
+        } else if id == self.record.id() {
+            TrayAction::ToggleRecord
         } else if id == self.shot.id() {
             TrayAction::Screenshot
         } else if id == self.pause.id() {

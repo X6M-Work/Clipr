@@ -155,6 +155,7 @@ struct ClipApp {
     compact_grid: bool,
     volume: f32,
     recorder: (bool, bool), // (en cours, en pause)
+    recording_session: bool,
     /// Le raccourci global a été refusé par Windows (pris par une autre appli).
     hotkey_failed: bool,
     /// Demandes « dernier clip » venues de l'icône de notification.
@@ -188,6 +189,7 @@ impl ClipApp {
             compact_grid: false,
             volume: 0.8,
             recorder: (ipc::recorder_running(), ipc::recorder_paused()),
+            recording_session: ipc::recorder_recording(),
             hotkey_failed: ipc::recorder_hotkey_failed(),
             last_status: Instant::now(),
             inbox: ipc::UiInbox::new(),
@@ -376,10 +378,11 @@ impl ClipApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let cfg = self.settings.saved().clone();
-                    let (dot, state_text) = match (running, paused) {
-                        (false, _) => (MUTED, "Recorder stopped"),
-                        (true, true) => (WARN, "Paused"),
-                        (true, false) => (REC, "Replay active"),
+                    let (dot, state_text) = match (running, paused, self.recording_session) {
+                        (false, _, _) => (MUTED, "Recorder stopped"),
+                        (true, _, true) => (REC, "Recording session"),
+                        (true, true, false) => (WARN, "Paused"),
+                        (true, false, false) => (REC, "Replay active"),
                     };
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
@@ -421,6 +424,18 @@ impl ClipApp {
                         });
                         if save_btn.inner.clicked() && !ipc::send(ipc::Cmd::SaveClip) {
                             self.toasts.err("Recorder is not responding");
+                        }
+
+                        ui.add_space(6.0);
+                        let rec_lbl = if self.recording_session { "■  Stop full recording" } else { "●  Start full recording" };
+                        let rec_btn = egui::Button::new(
+                            RichText::new(rec_lbl).color(if self.recording_session { Color32::WHITE } else { TEXT }),
+                        )
+                        .fill(if self.recording_session { Color32::from_rgb(72, 22, 24) } else { CARD })
+                        .stroke(if self.recording_session { Stroke::new(1.4, REC) } else { Stroke::new(1.0, BORDER) });
+                        if ui.add_sized([ui.available_width(), 30.0], rec_btn).clicked() {
+                            ipc::send(ipc::Cmd::ToggleRecord);
+                            self.last_status = Instant::now() - Duration::from_secs(10);
                         }
 
                         ui.add_space(6.0);
@@ -556,6 +571,7 @@ impl eframe::App for ClipApp {
         // État de l'enregistreur (événements nommés, interrogés 1×/s).
         if self.last_status.elapsed() > Duration::from_secs(1) {
             self.recorder = (ipc::recorder_running(), ipc::recorder_paused());
+            self.recording_session = self.recorder.0 && ipc::recorder_recording();
             self.hotkey_failed = self.recorder.0 && ipc::recorder_hotkey_failed();
             self.settings.sync_from_disk(&self.app_dir);
             self.last_status = Instant::now();
@@ -572,7 +588,15 @@ impl eframe::App for ClipApp {
         let newest = self.library.clips.first();
         if let (Some(before), Some(now)) = (&newest_before, newest) {
             let fresh = now.modified.elapsed().is_ok_and(|d| d < Duration::from_secs(10));
-            if &now.path != before && fresh && !now.name.contains("_trim") && !now.name.contains("_nomic") && !now.name.contains("_extrait") && !is_compressed_name(&now.name) {
+            if &now.path != before
+                && fresh
+                && !now.name.contains("_trim")
+                && !now.name.contains("_nomic")
+                && !now.name.contains("_extrait")
+                && !now.name.contains("_edit")
+                && !now.name.contains("_frame_")
+                && !is_compressed_name(&now.name)
+            {
                 let kind = if now.is_image { "New screenshot" } else { "New clip" };
                 self.toasts.ok(format!("{kind}: {}", now.name));
             }

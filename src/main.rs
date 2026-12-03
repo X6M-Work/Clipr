@@ -14,6 +14,7 @@ mod packet;
 mod paths;
 mod retention;
 mod ringbuf;
+mod session;
 mod sys;
 mod tests_cli;
 mod tray;
@@ -193,6 +194,8 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
     tray.set_screenshot_hotkey(&cfg.screenshot_hotkey, shot_hotkey.is_some() || cfg.screenshot_hotkey.is_empty());
     let mut mic_hotkey = register_optional_hotkey(&hotkeys, &cfg.mic_hotkey, None);
     tray.set_mic_hotkey(&cfg.mic_hotkey, mic_hotkey.is_some() || cfg.mic_hotkey.is_empty());
+    let mut rec_hotkey = register_optional_hotkey(&hotkeys, &cfg.record_hotkey, None);
+    tray.set_record_state(false, &cfg.record_hotkey, rec_hotkey.is_some() || cfg.record_hotkey.is_empty());
 
     let mut rec = Recorder::new(cfg);
     if let Err(e) = rec.start() {
@@ -236,6 +239,8 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                 actions.push(tray::TrayAction::ToggleMic);
             } else if shot_hotkey.is_some_and(|h| h.id() == ev.id()) {
                 actions.push(tray::TrayAction::Screenshot);
+            } else if rec_hotkey.is_some_and(|h| h.id() == ev.id()) {
+                actions.push(tray::TrayAction::ToggleRecord);
             }
         }
         while let Some(a) = tray.poll() {
@@ -248,6 +253,7 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                 sys::ipc::Cmd::TogglePause => tray::TrayAction::TogglePause,
                 sys::ipc::Cmd::SaveClip => tray::TrayAction::SaveClip,
                 sys::ipc::Cmd::ToggleMic => tray::TrayAction::ToggleMic,
+                sys::ipc::Cmd::ToggleRecord => tray::TrayAction::ToggleRecord,
             });
         }
         let mut quit = false;
@@ -265,6 +271,17 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                     }
                 }
                 tray::TrayAction::Screenshot => rec.screenshot(),
+                tray::TrayAction::ToggleRecord => {
+                    if let Err(e) = rec.toggle_session_recording() {
+                        tracing::error!("session recording : {e:#}");
+                        sys::beep_error();
+                    }
+                    tray.set_record_state(
+                        rec.is_session_recording(),
+                        &rec.config().record_hotkey,
+                        rec_hotkey.is_some() || rec.config().record_hotkey.is_empty(),
+                    );
+                }
                 tray::TrayAction::TogglePause => {
                     if let Err(e) = rec.set_paused(!rec.is_paused()) {
                         tracing::error!("reprise impossible : {e:#}");
@@ -319,6 +336,14 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                         mic_hotkey = register_optional_hotkey(&hotkeys, &c.mic_hotkey, mic_hotkey);
                         tray.set_mic_hotkey(&c.mic_hotkey, mic_hotkey.is_some() || c.mic_hotkey.is_empty());
                     }
+                    if c.record_hotkey != rec.config().record_hotkey || rec_hotkey.is_none() {
+                        rec_hotkey = register_optional_hotkey(&hotkeys, &c.record_hotkey, rec_hotkey);
+                        tray.set_record_state(
+                            rec.is_session_recording(),
+                            &c.record_hotkey,
+                            rec_hotkey.is_some() || c.record_hotkey.is_empty(),
+                        );
+                    }
                     tray.set_mic(c.microphone);
                     if let Err(e) = rec.apply_config(c) {
                         tracing::error!("{e:#}");
@@ -328,6 +353,7 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
             }
             tray.set_state(!rec.is_paused(), &rec.status());
             ipc.set_paused(rec.is_paused());
+            ipc.set_recording(rec.is_session_recording());
         }
         if quit {
             break;

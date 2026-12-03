@@ -9,6 +9,7 @@ use anyhow::Result;
 use crate::config::Config;
 use crate::mux::mp4::{self, AudioTrack, VideoTrack};
 use crate::ringbuf::{Ring, Snapshot};
+use crate::session::{SessionSpool, TRACK_AUDIO, TRACK_GAME, TRACK_MIC};
 use crate::sys::aac::AacEncoder;
 use crate::sys::audio::{AudioConfig, AudioPipeline, AudioTrackKind};
 use crate::sys::capture::CaptureTarget;
@@ -28,6 +29,9 @@ fn max_ring_bytes(cfg: &Config) -> usize {
 pub struct Recorder {
     cfg: Config,
     ring: Arc<Mutex<Ring>>,
+    /// Enregistrement continu sur disque (session complète), actif à la demande.
+    session: Arc<Mutex<Option<SessionSpool>>>,
+    session_started_at: Option<Instant>,
     video: Option<VideoPipeline>,
     video_info: Option<VideoInfo>,
     audio: Option<AudioPipeline>,
@@ -53,6 +57,8 @@ impl Recorder {
         Self {
             cfg,
             ring: Arc::new(Mutex::new(ring)),
+            session: Arc::new(Mutex::new(None)),
+            session_started_at: None,
             video: None,
             video_info: None,
             audio: None,
@@ -75,8 +81,16 @@ impl Recorder {
         self.paused
     }
 
+    pub fn is_session_recording(&self) -> bool {
+        self.session.lock().map(|s| s.is_some()).unwrap_or(false)
+    }
+
     /// Tray tooltip summary.
     pub fn status(&self) -> String {
+        if self.is_session_recording() {
+            let secs = self.session_started_at.map_or(0, |t| t.elapsed().as_secs());
+            return format!("REC {:02}:{:02}", secs / 60, secs % 60);
+        }
         if self.paused {
             return "paused".into();
         }
@@ -153,7 +167,13 @@ impl Recorder {
             upscale: std::env::var_os("CLIPR_ALLOW_UPSCALE").is_some(),
         };
         let ring = self.ring.clone();
+        let sess = self.session.clone();
         let started = VideoPipeline::start(make_cfg(target.clone()), move |p| {
+            if let Ok(mut s) = sess.lock() {
+                if let Some(spool) = s.as_mut() {
+                    spool.push_video(&p);
+                }
+            }
             if let Ok(mut r) = ring.lock() {
                 r.push_video(p);
             }
@@ -166,7 +186,13 @@ impl Recorder {
                 tracing::warn!("capture de la fenêtre du jeu impossible ({e:#}), repli sur l'écran");
                 let fallback = CaptureTarget::Monitor(self.cfg.monitor.clone());
                 let ring2 = self.ring.clone();
+                let sess2 = self.session.clone();
                 let v = VideoPipeline::start(make_cfg(fallback.clone()), move |p| {
+                    if let Ok(mut s) = sess2.lock() {
+                        if let Some(spool) = s.as_mut() {
+                            spool.push_video(&p);
+                        }
+                    }
                     if let Ok(mut r) = ring2.lock() {
                         r.push_video(p);
                     }
@@ -190,6 +216,7 @@ impl Recorder {
             return;
         }
         let ring = self.ring.clone();
+        let sess = self.session.clone();
         let cfg = AudioConfig {
             system: self.cfg.system_audio,
             microphone: self.cfg.microphone,
@@ -198,6 +225,7 @@ impl Recorder {
             output_device: self.cfg.audio_output_device.clone(),
             mic_device: self.cfg.mic_device.clone(),
             game_audio_only: self.cfg.game_audio_only,
+            extra_audio_apps: self.cfg.extra_audio_apps.clone(),
             mic_ptt_key: self.cfg.mic_ptt_key.clone(),
         };
         match AudioPipeline::start(
@@ -205,6 +233,16 @@ impl Recorder {
             (self.cfg.system_volume, self.cfg.mic_volume, self.cfg.mic_noise_gate),
             self.target_pid.clone(),
             move |p, kind| {
+                if let Ok(mut s) = sess.lock() {
+                    if let Some(spool) = s.as_mut() {
+                        let tr = match kind {
+                            AudioTrackKind::Main => TRACK_AUDIO,
+                            AudioTrackKind::GameOnly => TRACK_GAME,
+                            AudioTrackKind::MicOnly => TRACK_MIC,
+                        };
+                        spool.push_audio(tr, &p);
+                    }
+                }
                 if let Ok(mut r) = ring.lock() {
                     match kind {
                         AudioTrackKind::Main => r.push_audio(p),
@@ -308,6 +346,7 @@ impl Recorder {
             || old.audio_output_device != self.cfg.audio_output_device
             || old.mic_device != self.cfg.mic_device
             || old.game_audio_only != self.cfg.game_audio_only
+            || old.extra_audio_apps != self.cfg.extra_audio_apps
             || old.mic_ptt_key != self.cfg.mic_ptt_key;
         if video_changed {
             self.start()?;
@@ -322,11 +361,101 @@ impl Recorder {
 
     /// Arrête la capture et vide le buffer (libère la mémoire).
     pub fn stop(&mut self) {
+        if self.is_session_recording() {
+            let _ = self.stop_session_recording();
+        }
         self.audio = None;
         self.video = None;
         if let Ok(mut r) = self.ring.lock() {
             r.clear();
         }
+    }
+
+    /// Démarre ou arrête l'enregistrement continu (session complète sur disque).
+    /// Renvoie `true` si l'enregistrement vient de démarrer, `false` s'il vient d'être arrêté.
+    pub fn toggle_session_recording(&mut self) -> Result<bool> {
+        if self.is_session_recording() {
+            self.stop_session_recording()?;
+            Ok(false)
+        } else {
+            // S'assure que le pipeline vidéo tourne même si on était en pause / attente jeu.
+            if self.video.is_none() || self.paused || self.waiting_for_game {
+                let target = self.desired_target();
+                self.start_with_target(target)?;
+            }
+            let spool = SessionSpool::create(&self.cfg.output_dir)?;
+            if let Ok(mut s) = self.session.lock() {
+                *s = Some(spool);
+            }
+            self.session_started_at = Some(Instant::now());
+            tracing::info!("enregistrement de session complète démarré");
+            if self.cfg.sound_on_save {
+                crate::sys::beep();
+            }
+            show_toast(self.cfg.overlay_notifications, "Recording started", "Full session recording", ToastKind::Success);
+            Ok(true)
+        }
+    }
+
+    fn stop_session_recording(&mut self) -> Result<()> {
+        let spool = self.session.lock().ok().and_then(|mut s| s.take());
+        self.session_started_at = None;
+        let Some(spool) = spool else {
+            return Ok(());
+        };
+        let spool_path = spool.finish()?;
+        let Some(info) = self.video_info.clone() else {
+            let _ = std::fs::remove_file(&spool_path);
+            return Ok(());
+        };
+        let cfg = self.cfg.clone();
+        let base_prefix = cfg
+            .name_by_game
+            .then(|| self.active_game.as_ref().map(|g| g.name.clone()).or_else(crate::sys::shell::foreground_app_name))
+            .flatten()
+            .unwrap_or_else(|| "Clipr".into());
+        let prefix = format!("{base_prefix}_Session");
+        let audio = self.audio.as_ref().map(|a| AudioTrack {
+            sample_rate: crate::audio_mix::RATE as u32,
+            channels: crate::audio_mix::CHANNELS as u16,
+            asc: AacEncoder::audio_specific_config(),
+            priming: 0,
+            bitrate: a.cfg.bitrate,
+        });
+        let spool_for_thread = spool_path.clone();
+        let spawn = std::thread::Builder::new().name("clipr-session-mux".into()).spawn(move || {
+            let _ = std::fs::create_dir_all(&cfg.output_dir);
+            let dst = unique_path(&cfg.output_dir, &crate::paths::clip_file_name(&prefix));
+            let vt = VideoTrack { width: info.width, height: info.height, skip: 0, codec: info.codec };
+            match crate::session::mux_spool_to_mp4(&spool_for_thread, &dst, &vt, audio.as_ref()) {
+                Ok(st) => {
+                    tracing::info!(
+                        path = %dst.display(),
+                        duration_s = st.duration_s,
+                        mb = st.bytes as f64 / 1e6,
+                        "session complète enregistrée"
+                    );
+                    if cfg.sound_on_save {
+                        crate::sys::beep();
+                    }
+                    let mins = (st.duration_s / 60.0).floor() as u64;
+                    let secs = (st.duration_s % 60.0).round() as u64;
+                    let sub = format!("{mins:02}:{secs:02} • {:.1} MB", st.bytes as f64 / 1e6);
+                    show_toast(cfg.overlay_notifications, "Session saved", sub, ToastKind::Success);
+                    crate::retention::enforce(&cfg.output_dir, cfg.max_storage_gb, &dst);
+                }
+                Err(e) => {
+                    tracing::error!("échec finalisation session : {e:#}");
+                    crate::sys::beep_error();
+                    show_toast(cfg.overlay_notifications, "Session save failed", "", ToastKind::Error);
+                }
+            }
+        });
+        if let Err(e) = spawn {
+            tracing::error!("thread muxage session : {e}");
+            let _ = std::fs::remove_file(&spool_path);
+        }
+        Ok(())
     }
 
     pub fn set_paused(&mut self, paused: bool) -> Result<()> {
