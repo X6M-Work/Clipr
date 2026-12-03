@@ -20,7 +20,7 @@ Keeps the last **N** seconds of gameplay continuously in RAM using zero-copy GPU
   - **Game window capture** (`CreateForWindow`) so desktop & Alt-Tabs never leak into clips
   - Click-through Win32 topmost toast overlay (*Clip saved*, *Session saved*, *Screenshot saved*, *Microphone ON/muted*) — zero DirectX/Vulkan hooking, anti-cheat safe, 0% CPU when idle
 - **Built-in native clip library & editor** (separate `egui` process — releases 100% of its RAM when closed):
-  - Search, game filters, ★ Favorites (NTFS alternate data streams — survive renames), multi-select copy/trash, and **1-click 10 MB Discord compress** right from the gallery card hover
+  - Search, game filters, ★ Favorites (NTFS alternate data streams — survive renames), multi-select copy/trash, and **1-click 20 MB Discord compress** right from the gallery card hover
   - **Filmstrip + audio waveform** timeline, lossless **Trim** & **Cut middle / multi-trim** stitching, lossless **Remove mic** / audio track export
   - **Frame-by-frame stepping (`,` / `.`) & Save frame as PNG** (full native resolution, saved and copied to clipboard)
   - **Speed / Slow-motion (`0.25×`–`2×`)**, **independent Game / Mic volume sliders**, and **text / watermark overlay** with live canvas preview and GPU-accelerated export

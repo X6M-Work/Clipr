@@ -80,10 +80,10 @@ type CompressResult = anyhow::Result<(PathBuf, u64)>;
 
 /// Tailles proposées pour la compression (Mo) et leur usage typique.
 const COMPRESS_TARGETS: [(u32, &str); 4] = [
-    (10, "Discord free"),
+    (20, "Discord free"),
     (25, "email, messaging"),
-    (50, "Discord Nitro Basic"),
     (100, "high quality"),
+    (1000, "Discord Nitro"),
 ];
 
 impl PlayerView {
@@ -410,7 +410,12 @@ impl PlayerView {
                         ui.menu_button("Compress", |ui| {
                             ui.label(RichText::new(format!("Re-encodes {what} under the target size, then copies it")).small().color(MUTED));
                             for (mb, usage) in COMPRESS_TARGETS {
-                                if ui.button(format!("{mb} MB  ·  {usage}")).clicked() {
+                                let size_lbl = if mb >= 1000 && mb % 1000 == 0 {
+                                    format!("{} GB", mb / 1000)
+                                } else {
+                                    format!("{mb} MB")
+                                };
+                                if ui.button(format!("{size_lbl}  ·  {usage}")).clicked() {
                                     chosen = Some(mb);
                                     ui.close();
                                 }

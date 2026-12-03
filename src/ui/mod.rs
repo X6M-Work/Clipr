@@ -496,11 +496,11 @@ impl ClipApp {
     }
 }
 
-/// File produced by "Compress": name ending in `_<n>MB` or `_<n>Mo` (with optional `_<k>`).
+/// File produced by "Compress": name ending in `_<n>MB`, `_<n>GB`, `_<n>Mo`, or `_<n>Go` (with optional `_<k>`).
 fn is_compressed_name(name: &str) -> bool {
     name.split('_').any(|part| {
         part.len() > 2
-            && (part.ends_with("MB") || part.ends_with("Mo"))
+            && (part.ends_with("MB") || part.ends_with("GB") || part.ends_with("Mo") || part.ends_with("Go"))
             && part[..part.len() - 2].bytes().all(|b| b.is_ascii_digit())
     })
 }

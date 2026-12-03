@@ -279,11 +279,16 @@ fn video_stream_index(reader: &IMFSourceReader) -> Result<u32> {
 pub fn output_path(src: &Path, target_mb: u32) -> std::path::PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
     let dir = src.parent().unwrap_or(Path::new("."));
-    let first = dir.join(format!("{stem}_{target_mb}MB.mp4"));
+    let tag = if target_mb >= 1000 && target_mb % 1000 == 0 {
+        format!("{}GB", target_mb / 1000)
+    } else {
+        format!("{target_mb}MB")
+    };
+    let first = dir.join(format!("{stem}_{tag}.mp4"));
     if !first.exists() {
         return first;
     }
-    (2..1000).map(|i| dir.join(format!("{stem}_{target_mb}MB_{i}.mp4"))).find(|p| !p.exists()).unwrap_or(first)
+    (2..1000).map(|i| dir.join(format!("{stem}_{tag}_{i}.mp4"))).find(|p| !p.exists()).unwrap_or(first)
 }
 
 // ---------------------------------------------------------------------------

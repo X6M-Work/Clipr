@@ -163,7 +163,12 @@ impl ClipApp {
                         let status = if stopping {
                             format!("Cancelling {}…", job.label)
                         } else {
-                            format!("Compressing {} → {} MB…  {:.0}%", job.label, job.target_mb, frac * 100.0)
+                            let target_lbl = if job.target_mb >= 1000 && job.target_mb % 1000 == 0 {
+                                format!("{} GB", job.target_mb / 1000)
+                            } else {
+                                format!("{} MB", job.target_mb)
+                            };
+                            format!("Compressing {} → {target_lbl}…  {:.0}%", job.label, frac * 100.0)
                         };
                         ui.label(RichText::new(status).strong().color(Color32::WHITE));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -441,7 +446,7 @@ fn clip_card(ui: &mut egui::Ui, clip: &library::Clip, w: f32, selected: bool) ->
         p.text(c + egui::vec2(if clip.is_image { 0.0 } else { 1.5 }, 0.0), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(18.0), Color32::WHITE);
 
         if !clip.is_image {
-            let pill_txt = "⚡ 10 MB";
+            let pill_txt = "⚡ 20 MB";
             let galley = p.layout_no_wrap(pill_txt.into(), egui::FontId::proportional(11.5), Color32::from_rgb(10, 10, 12));
             let bl = trect.left_bottom() + egui::vec2(8.0, -8.0);
             let pill = egui::Rect::from_min_max(
@@ -511,7 +516,7 @@ fn clip_card(ui: &mut egui::Ui, clip: &library::Clip, w: f32, selected: bool) ->
     if clicked {
         if let (Some(pill), Some(ptr)) = (quick_compress_rect, resp.interact_pointer_pos()) {
             if pill.contains(ptr) {
-                act = Some(CardAction::Compress(10));
+                act = Some(CardAction::Compress(20));
                 clicked = false;
             }
         }
@@ -528,8 +533,13 @@ fn clip_card(ui: &mut egui::Ui, clip: &library::Clip, w: f32, selected: bool) ->
         }
         if !clip.is_image {
             ui.menu_button("Compress & copy", |ui| {
-                for (mb, hint) in [(10u32, "Discord free"), (25, "email"), (50, "Discord Nitro")] {
-                    if ui.button(format!("{mb} MB  ·  {hint}")).clicked() {
+                for (mb, hint) in [(20u32, "Discord free"), (25, "email"), (1000, "Discord Nitro")] {
+                    let size_lbl = if mb >= 1000 && mb % 1000 == 0 {
+                        format!("{} GB", mb / 1000)
+                    } else {
+                        format!("{mb} MB")
+                    };
+                    if ui.button(format!("{size_lbl}  ·  {hint}")).clicked() {
                         act = Some(CardAction::Compress(mb));
                         ui.close();
                     }
@@ -550,7 +560,7 @@ fn clip_card(ui: &mut egui::Ui, clip: &library::Clip, w: f32, selected: bool) ->
     });
     let over_pill = quick_compress_rect.zip(resp.hover_pos()).is_some_and(|(r, p)| r.contains(p));
     resp.on_hover_text(if over_pill {
-        "Compress under 10 MB for Discord & copy to clipboard".to_string()
+        "Compress under 20 MB for Discord & copy to clipboard".to_string()
     } else {
         clip.name.clone()
     });
