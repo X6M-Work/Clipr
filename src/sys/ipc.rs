@@ -18,15 +18,19 @@ pub enum Cmd {
     SaveClip,
     ToggleMic,
     ToggleRecord,
+    Bookmark,
+    SaveShortClip,
 }
 
-const CMDS: [(Cmd, PCWSTR); 6] = [
+const CMDS: [(Cmd, PCWSTR); 8] = [
     (Cmd::Quit, w!("Local\\Clipr.Quit")),
     (Cmd::Reload, w!("Local\\Clipr.Reload")),
     (Cmd::TogglePause, w!("Local\\Clipr.TogglePause")),
     (Cmd::SaveClip, w!("Local\\Clipr.SaveClip")),
     (Cmd::ToggleMic, w!("Local\\Clipr.ToggleMic")),
     (Cmd::ToggleRecord, w!("Local\\Clipr.ToggleRecord")),
+    (Cmd::Bookmark, w!("Local\\Clipr.Bookmark")),
+    (Cmd::SaveShortClip, w!("Local\\Clipr.SaveShortClip")),
 ];
 /// État « raccourci global refusé par Windows » (pris par une autre appli).
 const HOTKEY_FAILED: PCWSTR = w!("Local\\Clipr.HotkeyFailed");
@@ -62,6 +66,15 @@ impl Server {
             let hotkey_failed = CreateEventW(None, true, false, HOTKEY_FAILED)?;
             Ok(Self { cmds, paused, recording, hotkey_failed })
         }
+    }
+
+    /// Handles des commandes, dans l'ordre de `cmd_at` (attente groupée).
+    pub fn handles(&self) -> Vec<HANDLE> {
+        self.cmds.iter().map(|c| c.1).collect()
+    }
+
+    pub fn cmd_at(&self, i: usize) -> Option<Cmd> {
+        self.cmds.get(i).map(|c| c.0)
     }
 
     pub fn poll(&self) -> Vec<Cmd> {

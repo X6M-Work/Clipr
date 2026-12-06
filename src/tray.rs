@@ -11,7 +11,11 @@ pub enum TrayAction {
     OpenUi,
     OpenLatest,
     SaveClip,
+    /// Clip des dernières secondes seulement.
+    SaveShortClip,
     ToggleRecord,
+    /// Repère dans la session en cours (raccourci seulement).
+    Bookmark,
     Screenshot,
     TogglePause,
     ToggleMic,
@@ -25,7 +29,11 @@ pub struct Tray {
     open: MenuItem,
     latest: MenuItem,
     save: MenuItem,
+    /// Clip court (dernières secondes seulement).
+    short: MenuItem,
     record: MenuItem,
+    /// Repère dans la session (actif seulement pendant une session).
+    bookmark: MenuItem,
     shot: MenuItem,
     pause: MenuItem,
     mic: CheckMenuItem,
@@ -34,6 +42,10 @@ pub struct Tray {
     quit: MenuItem,
     icon_on: Icon,
     icon_off: Icon,
+    /// Libellé du raccourci de pause (vide = aucun), ajouté à l'élément Pause.
+    pause_hotkey: std::cell::RefCell<String>,
+    /// Dernière infobulle envoyée (évite de la renvoyer à chaque sondage).
+    tip: std::cell::RefCell<String>,
 }
 
 impl Tray {
@@ -41,7 +53,9 @@ impl Tray {
         let open = MenuItem::new("Open Clipr", true, None);
         let latest = MenuItem::new("Play latest clip", true, None);
         let save = MenuItem::new(format!("Save clip\t{hotkey}"), true, None);
+        let short = MenuItem::new("Save last 15 s", true, None);
         let record = MenuItem::new("Start full recording", true, None);
+        let bookmark = MenuItem::new("Bookmark this moment", false, None);
         let shot = MenuItem::new("Take screenshot", true, None);
         let pause = MenuItem::new("Pause recording", true, None);
         let mic = CheckMenuItem::new("Microphone", true, mic, None);
@@ -54,7 +68,9 @@ impl Tray {
             &latest,
             &PredefinedMenuItem::separator(),
             &save,
+            &short,
             &record,
+            &bookmark,
             &shot,
             &pause,
             &mic,
@@ -73,16 +89,33 @@ impl Tray {
             .with_icon(icon_on.clone())
             .build()
             .context("create tray icon")?;
-        Ok(Self { icon, open, latest, save, record, shot, pause, mic, folder, reload, quit, icon_on, icon_off })
+        Ok(Self { icon, open, latest, save, short, record, bookmark, shot, pause, mic, folder, reload, quit, icon_on, icon_off, pause_hotkey: Default::default(), tip: Default::default() })
     }
 
     /// Updates tray icon, tooltip, and Pause/Resume label.
     pub fn set_state(&self, recording: bool, detail: &str) {
         let _ = self.icon.set_icon(Some(if recording { self.icon_on.clone() } else { self.icon_off.clone() }));
-        let _ = self.icon.set_tooltip(Some(format!("Clipr — {detail}")));
-        self.pause.set_text(if recording { "Pause recording" } else { "Resume recording" });
+        self.set_tooltip(detail);
+        let base = if recording { "Pause recording" } else { "Resume recording" };
+        let hk = self.pause_hotkey.borrow();
+        self.pause.set_text(if hk.is_empty() { base.to_string() } else { format!("{base}\t{hk}") });
         self.save.set_enabled(recording);
+        self.short.set_enabled(recording);
         self.shot.set_enabled(recording);
+    }
+
+    /// Infobulle seule (durée de session, jeu détecté), envoyée seulement si elle change.
+    pub fn set_tooltip(&self, detail: &str) {
+        let tip = fit_tooltip(format!("Clipr — {detail}"));
+        if *self.tip.borrow() != tip {
+            let _ = self.icon.set_tooltip(Some(tip.clone()));
+            *self.tip.borrow_mut() = tip;
+        }
+    }
+
+    /// Raccourci de pause affiché dans le menu (pris en compte au prochain `set_state`).
+    pub fn set_pause_hotkey(&self, hotkey: &str, available: bool) {
+        *self.pause_hotkey.borrow_mut() = if hotkey.is_empty() { String::new() } else { hotkey_label(hotkey, available) };
     }
 
     pub fn set_mic(&self, on: bool) {
@@ -109,7 +142,21 @@ impl Tray {
         });
     }
 
+    pub fn set_bookmark_hotkey(&self, hotkey: &str, available: bool) {
+        self.bookmark.set_text(if hotkey.is_empty() {
+            "Bookmark this moment".to_string()
+        } else {
+            format!("Bookmark this moment\t{}", hotkey_label(hotkey, available))
+        });
+    }
+
+    pub fn set_short_clip(&self, seconds: u32, hotkey: &str, available: bool) {
+        let base = format!("Save last {seconds} s");
+        self.short.set_text(if hotkey.is_empty() { base } else { format!("{base}\t{}", hotkey_label(hotkey, available)) });
+    }
+
     pub fn set_record_state(&self, active: bool, hotkey: &str, available: bool) {
+        self.bookmark.set_enabled(active);
         let base = if active { "Stop full recording" } else { "Start full recording" };
         self.record.set_text(if hotkey.is_empty() {
             base.to_string()
@@ -132,8 +179,12 @@ impl Tray {
             TrayAction::OpenLatest
         } else if id == self.save.id() {
             TrayAction::SaveClip
+        } else if id == self.short.id() {
+            TrayAction::SaveShortClip
         } else if id == self.record.id() {
             TrayAction::ToggleRecord
+        } else if id == self.bookmark.id() {
+            TrayAction::Bookmark
         } else if id == self.shot.id() {
             TrayAction::Screenshot
         } else if id == self.pause.id() {
@@ -169,8 +220,35 @@ fn make_icon(recording: bool) -> Result<Icon> {
     Ok(Icon::from_rgba(crate::icon::rgba(N, recording), N, N)?)
 }
 
+/// L'infobulle Windows tient en 128 unités UTF-16, terminateur compris :
+/// au-delà, elle est coupée avec « … » (nom de jeu très long).
+fn fit_tooltip(tip: String) -> String {
+    const MAX: usize = 127;
+    if tip.encode_utf16().count() <= MAX {
+        return tip;
+    }
+    let mut out = String::new();
+    let mut units = 0;
+    for c in tip.chars() {
+        if units + c.len_utf16() > MAX - 1 {
+            break;
+        }
+        units += c.len_utf16();
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tooltip_fits_windows_limit() {
+        assert_eq!(super::fit_tooltip("Clipr — paused".into()), "Clipr — paused");
+        let long = super::fit_tooltip(format!("Clipr — {}", "🎮".repeat(100)));
+        assert!(long.encode_utf16().count() <= 127 && long.ends_with('…'));
+    }
+
     #[test]
     fn hotkey_labels() {
         assert_eq!(super::hotkey_label("Alt+F10", true), "Alt+F10");

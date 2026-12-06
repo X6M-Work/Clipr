@@ -201,13 +201,26 @@ pub fn fmt_size(b: u64) -> String {
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// "Today", "Yesterday", or "Dec 3, 2026".
-pub fn fmt_day(t: std::time::SystemTime) -> String {
-    let Some((y, m, d, _, _)) = crate::sys::shell::local_time(t) else { return "—".into() };
-    let today = crate::sys::shell::local_time(std::time::SystemTime::now());
-    let yesterday = crate::sys::shell::local_time(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400));
-    if today.is_some_and(|(ty, tm, td, _, _)| (ty, tm, td) == (y, m, d)) {
+/// Date locale (année, mois, jour).
+pub type Day = Option<(u16, u16, u16)>;
+
+/// Date locale (année, mois, jour) d'un instant.
+pub fn local_day(t: std::time::SystemTime) -> Day {
+    crate::sys::shell::local_time(t).map(|(y, m, d, _, _)| (y, m, d))
+}
+
+/// (aujourd'hui, hier) en dates locales, à calculer une fois par affichage.
+pub fn today_and_yesterday() -> (Day, Day) {
+    let now = std::time::SystemTime::now();
+    (local_day(now), local_day(now - std::time::Duration::from_secs(86_400)))
+}
+
+/// Libellé d'un groupe de jour : « Today », « Yesterday » ou « Dec 6, 2026 ».
+pub fn day_label(day: Day, (today, yesterday): (Day, Day)) -> String {
+    let Some((y, m, d)) = day else { return "—".into() };
+    if today == day {
         "Today".into()
-    } else if yesterday.is_some_and(|(ty, tm, td, _, _)| (ty, tm, td) == (y, m, d)) {
+    } else if yesterday == day {
         "Yesterday".into()
     } else {
         format!("{} {d}, {y}", MONTHS[(m.clamp(1, 12) - 1) as usize])
@@ -226,5 +239,10 @@ mod tests {
         assert_eq!(super::fmt_duration(3725.0), "1:02:05");
         assert_eq!(super::fmt_size(45_300_000), "45.3 MB");
         assert_eq!(super::fmt_time_precise(61.25), "1:01.2");
+        let tday = (Some((2026, 12, 6)), Some((2026, 12, 5)));
+        assert_eq!(super::day_label(Some((2026, 12, 6)), tday), "Today");
+        assert_eq!(super::day_label(Some((2026, 12, 5)), tday), "Yesterday");
+        assert_eq!(super::day_label(Some((2026, 1, 9)), tday), "Jan 9, 2026");
+        assert_eq!(super::day_label(None, tday), "—");
     }
 }

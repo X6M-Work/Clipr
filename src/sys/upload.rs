@@ -87,7 +87,14 @@ fn upload_multipart(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> b
         );
         let size = std::fs::metadata(path).context("lecture du fichier")?.len();
         let is_mp4 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
-        if is_mp4 && size > DISCORD_MAX_BYTES {
+        // Version déjà compressée sous la limite (Compress for Discord) : envoyée telle quelle.
+        let reuse = (is_mp4 && size > DISCORD_MAX_BYTES)
+            .then(|| super::transcode::reusable_output(path, DISCORD_MAX_BYTES, None))
+            .flatten();
+        if let Some((done, _)) = reuse {
+            tracing::info!(path = %done.display(), "Discord : version compressée existante réutilisée");
+            effective_path = done;
+        } else if is_mp4 && size > DISCORD_MAX_BYTES {
             let tmp = std::env::temp_dir().join(format!(
                 "clipr-discord-{}.mp4",
                 std::time::SystemTime::now()
@@ -172,10 +179,10 @@ fn upload_multipart(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> b
 // Cache de liens uploadés par fichier (flux NTFS secondaire `:clipr.links`)
 // ---------------------------------------------------------------------------
 
+const LINKS: &str = "clipr.links";
+
 fn links_stream(path: &Path) -> std::path::PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(":clipr.links");
-    std::path::PathBuf::from(s)
+    crate::favorites::stream(path, LINKS)
 }
 
 fn provider_key(p: UploadProvider) -> &'static str {
@@ -254,25 +261,14 @@ pub fn save_cached_link(path: &Path, provider: UploadProvider, url: &str, expiry
         .collect();
     entries.push((key.to_string(), exp, url.to_string()));
     let body: String = entries.iter().map(|(k, e, u)| format!("{k}|{e}|{u}\n")).collect();
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if std::fs::write(links_stream(path), body.as_bytes()).is_ok() {
-        if let Some(m) = modified {
-            if let Ok(f) = std::fs::File::options().write(true).open(path) {
-                let _ = f.set_modified(m);
-            }
-        }
-    }
+    // Date du clip gardée, même s'il est ouvert dans le lecteur.
+    let _ = crate::favorites::write_stream(path, LINKS, Some(body.as_bytes()));
 }
 
 /// Efface les liens mémorisés sur ce fichier (permet de forcer un nouvel upload).
 pub fn clear_cached_links(path: &Path) {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    if std::fs::remove_file(links_stream(path)).is_ok() {
-        if let Some(m) = modified {
-            if let Ok(f) = std::fs::File::options().write(true).open(path) {
-                let _ = f.set_modified(m);
-            }
-        }
+    if links_stream(path).exists() {
+        let _ = crate::favorites::write_stream(path, LINKS, None);
     }
 }
 
@@ -380,6 +376,7 @@ fn build_multipart_framing(
         Some("mp4") => "video/mp4",
         Some("gif") => "image/gif",
         Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
         _ => "application/octet-stream",
     };
     let mut prefix = Vec::new();
@@ -681,8 +678,9 @@ fn upload_youtube(path: &Path, cfg: &UploadConfig, progress: &dyn Fn(f32) -> boo
         _ => "unlisted",
     };
     let meta_json = format!(
-        "{{\"snippet\":{{\"title\":\"{}\",\"description\":\"Recorded with Clipr\",\"categoryId\":\"20\"}},\"status\":{{\"privacyStatus\":\"{}\"}}}}",
+        "{{\"snippet\":{{\"title\":\"{}\",\"description\":\"{}\",\"categoryId\":\"20\"}},\"status\":{{\"privacyStatus\":\"{}\"}}}}",
         json_escape(&title),
+        json_escape(&youtube_description(&crate::mux::demux::chapters(path))),
         privacy,
     );
     let auth_header = format!("Bearer {access_token}");
@@ -968,6 +966,39 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Description YouTube : les chapitres de session deviennent des horodatages
+/// (YouTube en fait des chapitres s'il y en a au moins 3, le premier à 0:00,
+/// chacun d'au moins 10 s ; sinon la liste est omise).
+fn youtube_description(chapters: &[(f64, String)]) -> String {
+    let mut list: Vec<(f64, &str)> = Vec::new();
+    for (t, name) in chapters {
+        let t = t.max(0.0).floor();
+        match list.last() {
+            None if t > 0.0 => {
+                list.push((0.0, "Start"));
+                list.push((t, name));
+            }
+            None => list.push((0.0, name)),
+            Some(&(prev, _)) if t - prev >= 10.0 => list.push((t, name)),
+            Some(_) => {} // trop proche du précédent : fusionné
+        }
+    }
+    let mut out = String::from("Recorded with Clipr");
+    if list.len() >= 3 {
+        out.push('\n');
+        for (t, name) in list {
+            let t = t as u64;
+            let stamp = if t >= 3600 {
+                format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+            } else {
+                format!("{}:{:02}", t / 60, t % 60)
+            };
+            out.push_str(&format!("\n{stamp} {name}"));
+        }
+    }
+    out
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1058,6 +1089,18 @@ fn parse_oauth_callback(request: &str) -> Result<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn youtube_description_lists_valid_chapters() {
+        let ch = |v: &[(f64, &str)]| v.iter().map(|&(t, n)| (t, n.to_string())).collect::<Vec<_>>();
+        assert_eq!(super::youtube_description(&[]), "Recorded with Clipr");
+        // Trop peu de chapitres pour YouTube : liste omise.
+        assert_eq!(super::youtube_description(&ch(&[(0.0, "Clip 1"), (40.0, "Clip 2")])), "Recorded with Clipr");
+        assert_eq!(
+            super::youtube_description(&ch(&[(12.5, "Clip 1"), (15.0, "Bookmark 1"), (95.0, "Clip 2"), (3725.0, "Clip 3")])),
+            "Recorded with Clipr\n\n0:00 Start\n0:12 Clip 1\n1:35 Clip 2\n1:02:05 Clip 3"
+        );
+    }
+
     use super::*;
 
     #[test]

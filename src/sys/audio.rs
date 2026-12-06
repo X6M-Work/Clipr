@@ -1,6 +1,6 @@
 //! Pipeline audio : WASAPI (loopback ou process loopback + micro optionnel) → mixeur → AAC → paquets.
 //!
-//! Un seul thread `clipr-audio`, réveillé toutes les 10 ms.
+//! Un seul thread `clipr-audio`, réveillé toutes les 20 ms.
 //! - Supporte Push-to-Talk (avec queue de maintien de 250 ms pour ne pas couper les fins de mots).
 //! - Lorsque `separate_mic` est actif avec jeu + micro, produit 3 pistes synchrones :
 //!   `Main` (mix jeu + micro, lue par défaut partout), `GameOnly` (jeu seul, permet de
@@ -24,6 +24,9 @@ use crate::packet::Packet;
 /// Retard de finalisation : un paquet WASAPI arrivé jusqu'à 80 ms après son
 /// horodatage est encore mixé à sa place.
 const LATENCY_FRAMES: i64 = RATE * 80 / 1000;
+
+/// Période de réveil du thread audio (100 ns) : 20 ms, soit 50 réveils/s.
+const POLL_100NS: i64 = 200_000;
 /// Maintien après relâchement de la touche Push-to-Talk (évite de couper la fin d'un mot).
 const PTT_RELEASE_TAIL: Duration = Duration::from_millis(250);
 
@@ -183,26 +186,44 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
     let mut out = Vec::new();
     let mut logged_offset = false;
     let mut next_default_check = Instant::now();
+    // Notifications Windows des changements de périphérique par défaut ; à
+    // défaut, interrogation chaque seconde. Contrôle de secours toutes les 30 s.
+    let watcher = match super::wasapi::DeviceWatcher::new() {
+        Ok(w) => Some(w),
+        Err(e) => {
+            tracing::debug!("notifications de périphériques audio indisponibles : {e:#}");
+            None
+        }
+    };
+    let default_id = |capture: bool, comm: bool| match &watcher {
+        Some(w) => w.default_id(capture, comm),
+        None => default_device_id(capture, comm),
+    };
     let mut cur_console_id: Option<String> = None;
     let mut cur_comm_id: Option<String> = None;
     let mut cur_mic_id: Option<String> = None;
     let mut extra_sources: Vec<(u32, AudioSource)> = Vec::new();
     let mut next_extra_scan = Instant::now();
+    let extra_targets = super::game::normalize_exe_names(&cfg.extra_audio_apps).len();
 
     while !stop.load(Ordering::Relaxed) {
-        timer.sleep_100ns(100_000); // 10 ms
+        // 20 ms : le tampon WASAPI fait 200 ms et un bloc AAC 21,3 ms ; la
+        // marge de 80 ms (LATENCY_FRAMES) couvre largement ce délai de lecture.
+        timer.sleep_100ns(POLL_100NS);
         let now_inst = Instant::now();
-        if now_inst >= next_default_check {
-            next_default_check = now_inst + Duration::from_secs(1);
+        let notified = watcher.as_ref().is_some_and(|w| w.take_changed());
+        if notified || now_inst >= next_default_check {
+            let period = if watcher.is_some() { 30 } else { 1 };
+            next_default_check = now_inst + Duration::from_secs(period);
             if cfg.system && cfg.output_device.is_empty() {
-                cur_console_id = default_device_id(false, false);
+                cur_console_id = default_id(false, false);
                 if auto_comm {
-                    let comm = default_device_id(false, true);
+                    let comm = default_id(false, true);
                     cur_comm_id = comm.filter(|id| cur_console_id.as_deref() != Some(id.as_str()));
                 }
             }
             if cfg.microphone && cfg.mic_device.is_empty() {
-                cur_mic_id = default_device_id(true, false);
+                cur_mic_id = default_id(true, false);
             }
         }
         let mic_muted = match ptt_vk {
@@ -328,7 +349,6 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
         // en parallèle du jeu actif lorsque `game_audio_only` est activé.
         if cfg.system && cfg.game_audio_only && !cfg.extra_audio_apps.is_empty() {
             if now_inst >= next_extra_scan {
-                next_extra_scan = now_inst + Duration::from_secs(2);
                 let mut want_pids = super::game::find_pids_by_exe_names(&cfg.extra_audio_apps);
                 if desired_pid != 0 {
                     want_pids.retain(|&p| p != desired_pid);
@@ -342,6 +362,11 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                         }
                     }
                 }
+                // Toutes les apps demandées sont captées : simple contrôle toutes
+                // les 30 s (nouvelle instance, PID changé). Sinon on cherche toutes
+                // les 2 s qu'elles démarrent ; une source fermée relance la recherche.
+                let all_found = extra_sources.len() >= extra_targets;
+                next_extra_scan = now_inst + Duration::from_secs(if all_found { 30 } else { 2 });
             }
             let sys_vol = volumes.system.load(Ordering::Relaxed);
             extra_sources.retain_mut(|(pid, src)| {
@@ -350,44 +375,59 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                     Ok(()) => true,
                     Err(e) => {
                         tracing::debug!(pid = *pid, "source audio additionnelle fermée : {e:#}");
+                        next_extra_scan = now_inst;
                         false
                     }
                 }
             });
         }
 
-        let start = mix.start();
         let upto = ticks_to_index(now_100ns()) - LATENCY_FRAMES;
-        pcm.clear();
-        mix.take_until(upto, &mut pcm);
-        enc.encode(&pcm, index_to_ticks(start), &mut out)?;
-        for f in out.drain(..) {
-            if !logged_offset {
-                tracing::debug!(first_in = index_to_ticks(start), first_out = f.pts, "horodatage AAC");
-                logged_offset = true;
-            }
+        if !logged_offset {
+            tracing::debug!(first_in = index_to_ticks(mix.start()), "horodatage AAC");
+            logged_offset = true;
+        }
+        encode_until(&mut mix, &mut enc, upto, &mut pcm, &mut out, |f| {
             stats.frames.fetch_add(1, Ordering::Relaxed);
             sink(Packet { data: f.data, pts: f.pts, duration: f.duration, key: true }, AudioTrackKind::Main);
-        }
+        })?;
         if let Some((gmix, genc)) = game_track.as_mut() {
-            let start = gmix.start();
-            pcm.clear();
-            gmix.take_until(upto, &mut pcm);
-            genc.encode(&pcm, index_to_ticks(start), &mut out)?;
-            for f in out.drain(..) {
+            encode_until(gmix, genc, upto, &mut pcm, &mut out, |f| {
                 sink(Packet { data: f.data, pts: f.pts, duration: f.duration, key: true }, AudioTrackKind::GameOnly);
-            }
+            })?;
         }
         if let Some((mmix, menc)) = mic_track.as_mut() {
-            let start = mmix.start();
-            pcm.clear();
-            mmix.take_until(upto, &mut pcm);
-            menc.encode(&pcm, index_to_ticks(start), &mut out)?;
-            for f in out.drain(..) {
+            encode_until(mmix, menc, upto, &mut pcm, &mut out, |f| {
                 sink(Packet { data: f.data, pts: f.pts, duration: f.duration, key: true }, AudioTrackKind::MicOnly);
-            }
+            })?;
         }
     }
     tracing::info!(thread_cpu_ms = super::thread_cpu_ms(), "thread audio terminé");
+    Ok(())
+}
+
+/// Plus grand bloc PCM finalisé d'un coup (1 s, 192 Kio) : après une veille
+/// ou un blocage, le silence de rattrapage est encodé par blocs au lieu d'être
+/// matérialisé entièrement en mémoire.
+const MAX_CHUNK_FRAMES: i64 = RATE;
+
+/// Finalise `mix` jusqu'à `upto` et encode le résultat, par blocs bornés.
+fn encode_until(
+    mix: &mut MixBuf,
+    enc: &mut AacEncoder,
+    upto: i64,
+    pcm: &mut Vec<i16>,
+    out: &mut Vec<super::aac::AacFrame>,
+    mut emit: impl FnMut(super::aac::AacFrame),
+) -> Result<()> {
+    while mix.start() < upto {
+        let start = mix.start();
+        pcm.clear();
+        mix.take_until(upto.min(start + MAX_CHUNK_FRAMES), pcm);
+        enc.encode(pcm, index_to_ticks(start), out)?;
+        for f in out.drain(..) {
+            emit(f);
+        }
+    }
     Ok(())
 }

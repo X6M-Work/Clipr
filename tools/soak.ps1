@@ -11,6 +11,15 @@ param(
 )
 
 $Exe = (Resolve-Path $Exe).Path
+# --quit ci-dessous ferme l'instance unique de Clipr, quelle qu'elle soit :
+# refuser de tourner si un autre clipr.exe (build installé de l'utilisateur)
+# est lancé, pour ne pas l'arrêter.
+$other = @(Get-CimInstance Win32_Process -Filter "Name='clipr.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ne $Exe })
+if ($other) {
+    "Un autre Clipr tourne ($($other[0].ExecutablePath)) : quittez-le d'abord, ce script l'arrêterait."
+    exit 1
+}
 # Clips de test hors de la galerie de l'utilisateur (hérité par Clipr).
 $env:CLIPR_OUTPUT_DIR = Join-Path $env:TEMP "Clipr-tests"
 & $Exe --quit | Out-Null

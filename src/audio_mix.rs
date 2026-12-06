@@ -70,14 +70,23 @@ impl MixBuf {
             self.buf.resize(needed, 0);
         }
         let src = &frames[(skip as usize) * CHANNELS..];
+        // Parcours par tranches contiguës (au plus deux) plutôt qu'un accès
+        // indexé au VecDeque par échantillon.
+        let (a, b) = self.buf.as_mut_slices();
+        let (a, b) = if offset < a.len() {
+            (&mut a[offset..], b)
+        } else {
+            (&mut b[offset - a.len()..], &mut [][..])
+        };
+        let (sa, sb) = src.split_at(src.len().min(a.len()));
         if percent == 100 {
-            for (k, s) in src.iter().enumerate() {
-                self.buf[offset + k] += *s as i32;
+            for (d, s) in a.iter_mut().zip(sa).chain(b.iter_mut().zip(sb)) {
+                *d += *s as i32;
             }
         } else {
             let g = percent as i32;
-            for (k, s) in src.iter().enumerate() {
-                self.buf[offset + k] += *s as i32 * g / 100;
+            for (d, s) in a.iter_mut().zip(sa).chain(b.iter_mut().zip(sb)) {
+                *d += *s as i32 * g / 100;
             }
         }
     }
@@ -127,6 +136,26 @@ impl SourceClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test --release mix_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mix_bench() {
+        let pkt: Vec<i16> = (0..480 * CHANNELS).map(|i| (i as i16).wrapping_mul(37)).collect();
+        let mut m = MixBuf::new(0);
+        let mut out = Vec::new();
+        let t = std::time::Instant::now();
+        // 10 min de deux sources (paquets de 10 ms) + finalisation toutes les 20 ms.
+        for k in 0..60_000i64 {
+            m.add_scaled(k * 480, &pkt, 100);
+            m.add_scaled(k * 480, &pkt, 80);
+            if k % 2 == 1 {
+                out.clear();
+                m.take_until((k - 1) * 480, &mut out);
+            }
+        }
+        eprintln!("10 min de mixage à 2 sources : {} ms", t.elapsed().as_millis());
+    }
 
     #[test]
     fn mixes_and_fills_silence() {

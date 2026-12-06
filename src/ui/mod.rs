@@ -6,6 +6,7 @@ mod gallery;
 mod image_view;
 mod library;
 mod player_view;
+mod scrub;
 mod settings;
 mod style;
 
@@ -23,7 +24,20 @@ use crate::sys::ipc;
 use library::Library;
 use style::{fmt_size, ACCENT, BG, BORDER, BORDER_HOVER, CARD, CARD_HOVER, MUTED, OK, PANEL, REC, SIDEBAR, TEXT, WARN};
 
+/// Sous ce seuil, l'espace libre du disque des clips est signalé en orange.
+const LOW_DISK: u64 = 5_000_000_000;
+
 pub fn run(app_dir: &Path, open: Option<PathBuf>) -> Result<()> {
+    if let Some(file) = &open {
+        // Déjà ouverte : lui transmettre le fichier plutôt que l'ignorer.
+        if crate::paths::write_open_request(app_dir, file) {
+            if ipc::ask_ui_open_latest() {
+                crate::sys::shell::focus_ui();
+                return Ok(());
+            }
+            let _ = crate::paths::take_open_request(app_dir);
+        }
+    }
     if crate::sys::shell::focus_ui() {
         return Ok(()); // déjà ouverte : ramenée au premier plan
     }
@@ -54,6 +68,30 @@ pub fn run(app_dir: &Path, open: Option<PathBuf>) -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("interface : {e}"))
+}
+
+/// Fenêtre « Rename » partagée (galerie, lecteur, captures) : `Some(true)`
+/// pour valider (bouton ou Entrée), `Some(false)` pour annuler (Échap),
+/// `None` tant qu'elle reste ouverte.
+pub(super) fn rename_dialog(ctx: &egui::Context, heading: &str, name: &mut String) -> Option<bool> {
+    let mut out = None;
+    egui::Modal::new(egui::Id::unique("rename-dialog")).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.heading(heading);
+        ui.add_space(6.0);
+        let edit = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+        edit.request_focus();
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(style::primary("Rename")).clicked() || enter {
+                out = Some(true);
+            } else if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                out = Some(false);
+            }
+        });
+    });
+    out
 }
 
 fn app_icon() -> egui::IconData {
@@ -120,6 +158,111 @@ pub(super) enum MediaFilter {
     Videos,
     Screenshots,
     Favorites,
+    /// Enregistrements de session complète (pas leurs extraits).
+    Sessions,
+}
+
+/// Ordre de la galerie.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub(super) enum SortBy {
+    Newest,
+    Oldest,
+    /// Plus gros d'abord (faire de la place).
+    Largest,
+    /// Par nom, A → Z (« clip 2 » avant « clip 10 »).
+    Name,
+}
+
+/// Affichage de la galerie, conservé d'une ouverture de la fenêtre à l'autre.
+const VIEW_PREFS: &str = "gallery.txt";
+
+/// Volume du lecteur à la première ouverture.
+const DEFAULT_VOLUME: f32 = 0.8;
+
+/// Zoom de l'interface (Ctrl + / Ctrl − / Ctrl 0), en pourcentage borné.
+const ZOOM_RANGE: (u32, u32) = (50, 300);
+
+/// Préférences d'affichage retenues entre deux ouvertures de la fenêtre.
+#[derive(PartialEq, Clone, Copy, Debug)]
+struct ViewPrefs {
+    compact: bool,
+    sort: SortBy,
+    volume: f32,
+    zoom: f32,
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        Self { compact: false, sort: SortBy::Newest, volume: DEFAULT_VOLUME, zoom: 1.0 }
+    }
+}
+
+fn parse_view_prefs(text: &str) -> ViewPrefs {
+    let mut out = ViewPrefs::default();
+    let pct = |l: &str, key: &str| l.strip_prefix(key).and_then(|v| v.parse::<u32>().ok());
+    for line in text.lines() {
+        match line.trim() {
+            "grid=compact" => out.compact = true,
+            "sort=oldest" => out.sort = SortBy::Oldest,
+            "sort=largest" => out.sort = SortBy::Largest,
+            "sort=name" => out.sort = SortBy::Name,
+            l => {
+                if let Some(v) = pct(l, "volume=") {
+                    out.volume = v.min(100) as f32 / 100.0;
+                } else if let Some(v) = pct(l, "zoom=") {
+                    out.zoom = v.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1) as f32 / 100.0;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn view_prefs_text(p: &ViewPrefs) -> String {
+    let sort = match p.sort {
+        SortBy::Newest => "newest",
+        SortBy::Oldest => "oldest",
+        SortBy::Largest => "largest",
+        SortBy::Name => "name",
+    };
+    let volume = (p.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let zoom = ((p.zoom * 100.0).round() as u32).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+    format!("grid={}\nsort={sort}\nvolume={volume}\nzoom={zoom}\n", if p.compact { "compact" } else { "wide" })
+}
+
+impl ClipApp {
+    pub(super) fn save_view_prefs(&self) {
+        let prefs = ViewPrefs { compact: self.compact_grid, sort: self.sort, volume: self.volume, zoom: self.ui_zoom };
+        let _ = std::fs::write(self.app_dir.join(VIEW_PREFS), view_prefs_text(&prefs));
+    }
+
+    /// Zoom de l'interface changé (raccourcis d'egui) : retenu.
+    fn remember_zoom(&mut self, ctx: &egui::Context) {
+        let z = ctx.zoom_factor();
+        if (z - self.ui_zoom).abs() > 0.001 {
+            self.ui_zoom = z;
+            self.save_view_prefs();
+        }
+    }
+
+    /// Volume du lecteur qui se ferme, retenu pour les clips suivants et les
+    /// prochaines ouvertures de la fenêtre.
+    /// Lecteur qui se ferme : sa position (longs clips) et son volume sont retenus.
+    fn release_player(&mut self, p: player_view::PlayerView) {
+        if let Some((path, at)) = p.remember_position() {
+            if let Some(c) = self.library.clips.iter_mut().find(|c| c.path == path) {
+                c.resume = at;
+            }
+        }
+        self.remember_volume(p.volume());
+    }
+
+    fn remember_volume(&mut self, volume: f32) {
+        if volume != self.volume {
+            self.volume = volume;
+            self.save_view_prefs();
+        }
+    }
 }
 
 pub(super) struct GalleryCompress {
@@ -152,26 +295,65 @@ struct ClipApp {
     search: String,
     game: Option<String>,
     filter: MediaFilter,
+    sort: SortBy,
+    /// Clips vidéo tels qu'affichés au dernier rendu de la galerie (filtres,
+    /// recherche, tri) : ordre de N / P dans le lecteur.
+    gallery_order: Vec<PathBuf>,
+    /// Fichiers enregistrés dans le dossier de repli (bannière de la galerie)
+    /// et date de la dernière lecture de leur liste.
+    fallback_saves: (Vec<PathBuf>, Option<Instant>),
+    /// Erreur de `config.toml` (valeurs par défaut utilisées), revérifiée
+    /// toutes les quelques secondes ; masquée par « Dismiss » jusqu'à la suivante.
+    config_error: (Option<String>, Option<Instant>, Option<String>),
     compact_grid: bool,
     volume: f32,
     recorder: (bool, bool), // (en cours, en pause)
     recording_session: bool,
+    /// Début de la session en cours (lu dans le nom de son spool) et dernière recherche.
+    session_since: Option<std::time::SystemTime>,
+    session_scan: Option<Instant>,
     /// Le raccourci global a été refusé par Windows (pris par une autre appli).
     hotkey_failed: bool,
     /// Demandes « dernier clip » venues de l'icône de notification.
     inbox: Option<ipc::UiInbox>,
     /// Sélection multiple (Ctrl+clic) : copier ou mettre à la Corbeille d'un coup.
     selected: std::collections::HashSet<PathBuf>,
+    /// Dernier clip cliqué dans la sélection : départ d'un Maj+clic.
+    select_anchor: Option<PathBuf>,
+    /// Carte active au clavier (flèches) ; cadre affiché seulement après une flèche.
+    focus: Option<PathBuf>,
+    focus_ring: bool,
+    /// Faire défiler jusqu'à la carte active dès qu'elle apparaît (clip fusionné).
+    focus_scroll: bool,
+    /// Renommage en cours depuis la galerie : clip et nom saisi.
+    rename: Option<(PathBuf, String)>,
+    /// Fenêtre d'aide des raccourcis clavier (F1).
+    shortcuts: bool,
+    /// Espace libre du disque des clips, relu au plus toutes les 10 s.
+    disk_free: (Option<u64>, Option<Instant>),
+    /// Fusion de clips en cours (thread) : fichier créé ou message d'erreur.
+    merging: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// Jeu reconnu par l'enregistreur, relu au plus toutes les 2 s.
+    current_game: (Option<String>, Option<Instant>),
     /// Compression rapide en arrière-plan lancée depuis la galerie.
     compressing: Option<GalleryCompress>,
     /// Upload par lien en arrière-plan lancé depuis la galerie.
     uploading: Option<GalleryUpload>,
     last_status: Instant,
+    /// Fenêtre réduite depuis… ; les miniatures sont libérées après 30 s.
+    minimized_since: Option<Instant>,
+    /// Zoom de l'interface retenu (Ctrl + / Ctrl − / Ctrl 0).
+    ui_zoom: f32,
+    /// Aperçu au survol de la carte vidéo sous le pointeur.
+    scrub: Option<scrub::HoverScrub>,
 }
 
 impl ClipApp {
     fn new(app_dir: PathBuf, ctx: egui::Context) -> Self {
         let cfg = Config::load(&app_dir);
+        let prefs = parse_view_prefs(&std::fs::read_to_string(app_dir.join(VIEW_PREFS)).unwrap_or_default());
+        let ViewPrefs { compact: compact_grid, sort, volume, zoom: ui_zoom } = prefs;
+        ctx.set_zoom_factor(ui_zoom);
         let mut library = Library::new(cfg.output_dir.clone());
         library.refresh(true);
         Self {
@@ -186,14 +368,32 @@ impl ClipApp {
             search: String::new(),
             game: None,
             filter: MediaFilter::All,
-            compact_grid: false,
-            volume: 0.8,
+            sort,
+            gallery_order: Vec::new(),
+            fallback_saves: (Vec::new(), None),
+            config_error: (None, None, None),
+            compact_grid,
+            volume,
+            ui_zoom,
+            scrub: None,
             recorder: (ipc::recorder_running(), ipc::recorder_paused()),
             recording_session: ipc::recorder_recording(),
+            session_since: None,
+            session_scan: None,
             hotkey_failed: ipc::recorder_hotkey_failed(),
             last_status: Instant::now(),
+            minimized_since: None,
             inbox: ipc::UiInbox::new(),
             selected: Default::default(),
+            select_anchor: None,
+            focus: None,
+            focus_ring: false,
+            focus_scroll: false,
+            rename: None,
+            shortcuts: false,
+            disk_free: (None, None),
+            merging: None,
+            current_game: (None, None),
             compressing: None,
             uploading: None,
         }
@@ -257,6 +457,11 @@ impl ClipApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let spawn = std::thread::Builder::new().name("clipr-compress".into()).spawn(move || {
             let r = (|| {
+                // Déjà compressé à cette taille (et source inchangée) : réutilisé.
+                if let Some(done) = crate::sys::transcode::reusable_output(&src, target_mb as u64 * 1_000_000, Some(target_mb)) {
+                    p2.store(1f32.to_bits(), Ordering::Relaxed);
+                    return Ok(done);
+                }
                 let _com = crate::sys::com::ComGuard::init_mta()?;
                 let _mf = crate::sys::com::MfGuard::start()?;
                 let dst = crate::sys::transcode::output_path(&src, target_mb);
@@ -274,7 +479,12 @@ impl ClipApp {
     }
 
     fn open_clip(&mut self, path: PathBuf) {
-        if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("png") || x.eq_ignore_ascii_case("gif")) {
+        // Une seule vue média à la fois : le lecteur (décodeur, textures) ou
+        // l'image (pleine résolution) précédents sont libérés avant d'ouvrir.
+        self.close_player();
+        self.image = None;
+        self.scrub = None;
+        if crate::paths::is_image_path(&path) {
             self.image = Some(image_view::ImageView::open(path, &self.ctx));
             self.page = Page::Image;
             return;
@@ -285,7 +495,7 @@ impl ClipApp {
 
     fn close_player(&mut self) {
         if let Some(p) = self.player.take() {
-            self.volume = p.volume();
+            self.release_player(p);
         }
         self.page = Page::Clips;
     }
@@ -344,10 +554,9 @@ impl ClipApp {
         ui.add_space(10.0);
 
         if nav_item(ui, "Settings", None, self.page == Page::Settings, NavIcon::Settings) {
-            if let Some(p) = &self.player {
-                self.volume = p.volume();
+            if let Some(p) = self.player.take() {
+                self.release_player(p);
             }
-            self.player = None;
             self.image = None;
             if self.page != Page::Settings {
                 self.settings.sync_from_disk(&self.app_dir);
@@ -365,9 +574,35 @@ impl ClipApp {
 
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                let cap = if max_gb == 0 { String::new() } else { format!(" / {max_gb} GB") };
+                let mut cap = if max_gb == 0 { String::new() } else { format!(" / {max_gb} GB") };
+                match self.settings.saved().max_age_days {
+                    0 => {}
+                    1 => cap.push_str(" · kept 1 day"),
+                    d => cap.push_str(&format!(" · kept {d} days")),
+                }
                 let noun = if total == 1 { "item" } else { "items" };
                 ui.label(RichText::new(format!("{total} {noun} · {used}{cap}")).size(11.5).color(MUTED));
+            });
+            if self.disk_free.1.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(10)) {
+                self.disk_free = (crate::sys::free_disk_bytes(&self.library.dir), Some(Instant::now()));
+            }
+            if let Some(free) = self.disk_free.0 {
+                let low = free < LOW_DISK;
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    let txt = RichText::new(format!("{} free on disk", fmt_size(free))).size(11.5);
+                    let l = ui.label(if low { txt.color(WARN) } else { txt.color(MUTED) });
+                    if low {
+                        l.on_hover_text("Little space left: clips and full recordings may fail to save. Free some space or change the clips folder in Settings.");
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                let l = ui.add(egui::Label::new(RichText::new("Keyboard shortcuts (F1)").size(11.5).color(MUTED)).sense(Sense::click()));
+                if l.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.shortcuts = true;
+                }
             });
             if max_gb > 0 {
                 let frac = (used_bytes as f32 / (max_gb as f32 * 1e9)).clamp(0.0, 1.0);
@@ -394,11 +629,34 @@ impl ClipApp {
                         (true, true, false) => (WARN, "Paused"),
                         (true, false, false) => (REC, "Replay active"),
                     };
+                    if self.current_game.1.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                        self.current_game = (crate::paths::read_current_game(&self.app_dir), Some(Instant::now()));
+                    }
+                    let game = self.current_game.0.clone().filter(|_| running && !paused);
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.5, dot);
                         ui.label(RichText::new(state_text).strong().size(13.5).color(Color32::WHITE));
-                        if running && !paused {
+                        if let Some(g) = &game {
+                            ui.label(RichText::new(format!("· {g}")).size(12.0).color(MUTED))
+                                .on_hover_text("Game detected by the recorder (see Always a game / Never a game in Settings)");
+                        }
+                        let elapsed = self
+                            .session_since
+                            .filter(|_| self.recording_session)
+                            .and_then(|t| t.elapsed().ok());
+                        if let Some(e) = elapsed {
+                            let s = e.as_secs();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(REC),
+                                );
+                            });
+                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                        } else if running && !paused {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!("{}s · {}fps", cfg.buffer_seconds, cfg.fps))
@@ -435,6 +693,17 @@ impl ClipApp {
                         if save_btn.inner.clicked() && !ipc::send(ipc::Cmd::SaveClip) {
                             self.toasts.err("Recorder is not responding");
                         }
+                        // Clic droit : clip court (dernières secondes seulement).
+                        let mut short = false;
+                        save_btn.inner.context_menu(|ui| {
+                            if ui.button(format!("Save last {} s", cfg.short_clip_seconds)).clicked() {
+                                short = true;
+                                ui.close();
+                            }
+                        });
+                        if short && !ipc::send(ipc::Cmd::SaveShortClip) {
+                            self.toasts.err("Recorder is not responding");
+                        }
 
                         ui.add_space(6.0);
                         let rec_lbl = if self.recording_session { "■  Stop full recording" } else { "●  Start full recording" };
@@ -446,6 +715,19 @@ impl ClipApp {
                         if ui.add_sized([ui.available_width(), 30.0], rec_btn).clicked() {
                             ipc::send(ipc::Cmd::ToggleRecord);
                             self.last_status = Instant::now() - Duration::from_secs(10);
+                        }
+                        if self.recording_session {
+                            ui.add_space(6.0);
+                            let hk = &cfg.bookmark_hotkey;
+                            let lbl = if hk.is_empty() { "◆  Bookmark this moment".to_string() } else { format!("◆  Bookmark  ·  {hk}") };
+                            if ui
+                                .add_sized([ui.available_width(), 30.0], egui::Button::new(lbl))
+                                .on_hover_text("Adds a chapter to the full recording at this moment (no clip file)")
+                                .clicked()
+                                && !ipc::send(ipc::Cmd::Bookmark)
+                            {
+                                self.toasts.err("Recorder is not responding");
+                            }
                         }
 
                         ui.add_space(6.0);
@@ -576,18 +858,46 @@ fn nav_item(ui: &mut egui::Ui, label: &str, count: Option<usize>, selected: bool
 }
 
 impl eframe::App for ClipApp {
+    /// Fenêtre fermée pendant la lecture : le volume choisi est gardé.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(p) = self.player.take() {
+            self.release_player(p);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.remember_zoom(&ctx);
+        // Aide des raccourcis : F1 l'ouvre ou la ferme ; ouverte, elle garde
+        // les touches (Échap ne ramène pas aussi à la bibliothèque).
+        if !self.settings.capturing_key() && ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.shortcuts = !self.shortcuts;
+        }
+        if self.shortcuts {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.shortcuts = false;
+            }
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Copy | egui::Event::Text(_))));
+        }
         // État de l'enregistreur (événements nommés, interrogés 1×/s).
         if self.last_status.elapsed() > Duration::from_secs(1) {
             self.recorder = (ipc::recorder_running(), ipc::recorder_paused());
             self.recording_session = self.recorder.0 && ipc::recorder_recording();
+            if !self.recording_session {
+                self.session_since = None;
+            } else if self.session_since.is_none() && self.session_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                self.session_scan = Some(Instant::now());
+                self.session_since = crate::session::live_session_start(&self.settings.saved().output_dir);
+            }
             self.hotkey_failed = self.recorder.0 && ipc::recorder_hotkey_failed();
             self.settings.sync_from_disk(&self.app_dir);
             self.last_status = Instant::now();
             if self.inbox.as_ref().is_some_and(|i| i.open_latest_requested()) {
                 self.library.refresh(true);
-                if let Some(p) = self.library.clips.first().map(|c| c.path.clone()) {
+                let asked = crate::paths::take_open_request(&self.app_dir).filter(|p| p.is_file());
+                // Sinon « Play latest clip » : la vidéo la plus récente (pas une capture).
+                let latest = || self.library.clips.iter().find(|c| !crate::paths::is_image_path(&c.path)).map(|c| c.path.clone());
+                if let Some(p) = asked.or_else(latest) {
                     self.open_clip(p);
                 }
             }
@@ -605,6 +915,8 @@ impl eframe::App for ClipApp {
                 && !now.name.contains("_extrait")
                 && !now.name.contains("_edit")
                 && !now.name.contains("_frame_")
+                && !now.name.contains("_merged")
+                && !now.name.contains("_crop")
                 && !is_compressed_name(&now.name)
             {
                 let kind = if now.is_image { "New screenshot" } else { "New clip" };
@@ -612,6 +924,20 @@ impl eframe::App for ClipApp {
             }
         }
         self.library.update_thumbs(&ctx);
+        // Réduite plus de 30 s : les miniatures (jusqu'à ~22 Mo de textures)
+        // sont rendues ; la galerie les recharge du cache disque au retour.
+        if ctx.input(|i| i.viewport().minimized).unwrap_or(false) {
+            let since = *self.minimized_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(30) {
+                let n = self.library.release_thumbs() + crate::sys::thumb::release_timelines();
+                if n > 0 {
+                    tracing::info!(n, "fenêtre réduite : miniatures libérées");
+                    crate::sys::trim_working_set();
+                }
+            }
+        } else {
+            self.minimized_since = None;
+        }
         if let Some(job) = &self.compressing {
             let cancelled = job.cancel.load(Ordering::Relaxed);
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -703,8 +1029,19 @@ impl eframe::App for ClipApp {
                 }
                 Page::Player => {
                     let upload_cfg = self.upload_config();
+                    // Clips vidéo dans l'ordre affiché par la galerie (N / P) ;
+                    // à défaut (ouvert hors galerie), tous les clips triés.
+                    let cur = self.player.as_ref().map(|p| p.path.clone());
+                    let siblings: Vec<PathBuf> = if cur.as_ref().is_some_and(|c| self.gallery_order.contains(c)) {
+                        self.gallery_order.clone()
+                    } else {
+                        let clips = &self.library.clips;
+                        let mut order: Vec<usize> = (0..clips.len()).filter(|&i| !clips[i].is_image).collect();
+                        gallery::sort_visible(&mut order, self.sort, |i| clips[i].size, |i| clips[i].name.as_str());
+                        order.into_iter().map(|i| clips[i].path.clone()).collect()
+                    };
                     let action = match self.player.as_mut() {
-                        Some(p) => p.ui(ui, &mut self.toasts, &upload_cfg),
+                        Some(p) => p.ui(ui, &mut self.toasts, &upload_cfg, &siblings),
                         None => player_view::Action::Back,
                     };
                     match action {
@@ -712,18 +1049,147 @@ impl eframe::App for ClipApp {
                         player_view::Action::Back => self.close_player(),
                         player_view::Action::LibraryChanged => self.library.refresh(true),
                         player_view::Action::Deleted => {
+                            // Comme pour les captures : enchaîner sur le clip suivant
+                            // (ou le précédent en fin de liste).
+                            let i = cur.as_ref().and_then(|c| siblings.iter().position(|p| p == c));
+                            let next = i.and_then(|i| siblings.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| siblings.get(j))));
+                            let next = next.cloned();
+                            if let Some(c) = &cur {
+                                self.gallery_order.retain(|p| p != c);
+                            }
                             self.close_player();
                             self.library.refresh(true);
+                            if let Some(p) = next.filter(|p| p.exists()) {
+                                self.open_clip(p);
+                            }
                         }
+                        player_view::Action::Open(p) => self.open_clip(p),
                     }
                 }
             });
+        if self.shortcuts && shortcuts_dialog(&ctx) {
+            self.shortcuts = false;
+        }
         self.toasts.show(&ctx);
     }
 }
 
+/// Raccourcis clavier par écran (aussi dans le README).
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Library",
+        &[
+            ("← → ↑ ↓", "Move between clips"),
+            ("Home / End", "First / last clip"),
+            ("Enter", "Open"),
+            ("Space", "Select"),
+            ("Ctrl+click / Shift+click", "Add to selection / select a range"),
+            ("Ctrl+A", "Select all shown"),
+            ("Ctrl+C", "Copy the files (paste in Discord, Explorer…)"),
+            ("F / F2 / Del", "Favorite / rename / Recycle Bin"),
+            ("Esc", "Clear selection"),
+            ("Ctrl + / Ctrl − / Ctrl 0", "Interface zoom (kept) · reset"),
+        ],
+    ),
+    (
+        "Player",
+        &[
+            ("Space / K", "Play / pause"),
+            ("← → (J / L)", "−5 s / +5 s (Shift: ±1 s)"),
+            (", / .", "Previous / next frame"),
+            ("Home / End", "Start / end (of the trim)"),
+            ("↑ / ↓ · M", "Volume ±10 % · mute"),
+            ("R", "Loop the clip (or the trim)"),
+            ("I / O · X", "Trim start / end · cut middle"),
+            ("PgUp / PgDn · C", "Previous / next chapter · trim to chapter"),
+            ("N / P", "Next / previous clip"),
+            ("F / F2 / Ctrl+C / Del", "Favorite / rename / copy / Recycle Bin"),
+            ("Esc", "Close trim / back to library"),
+        ],
+    ),
+    (
+        "Screenshot viewer",
+        &[
+            ("← → · Home / End", "Previous / next · first / last screenshot"),
+            ("Wheel · drag · double-click", "Zoom · pan · fit / 100 %"),
+            ("+ / − · 0 · 1", "Zoom in / out · fit · real size"),
+            ("C", "Crop (Enter saves, Esc cancels)"),
+            ("Space", "Pause / resume a GIF"),
+            ("F / F2 / Ctrl+C / Del", "Favorite / rename / copy / Recycle Bin"),
+            ("Esc", "Back to library"),
+        ],
+    ),
+];
+
+/// Fenêtre des raccourcis ; `true` quand elle est fermée.
+fn shortcuts_dialog(ctx: &egui::Context) -> bool {
+    let mut close = false;
+    let screen = ctx.content_rect();
+    let modal = egui::Modal::new(egui::Id::unique("shortcuts-dialog")).show(ctx, |ui| {
+        // Deux colonnes (bibliothèque + visionneuse | lecteur) si la place le permet.
+        let wide = screen.width() >= 900.0;
+        ui.set_width(if wide { 820.0 } else { (screen.width() - 60.0).max(300.0) });
+        ui.heading("Keyboard shortcuts");
+        ui.add_space(4.0);
+        let section = |ui: &mut egui::Ui, screen: &str, keys: &[(&str, &str)]| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(screen).strong().color(TEXT));
+            egui::Grid::new(("shortcuts", screen)).num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                for (k, what) in keys {
+                    ui.label(RichText::new(*k).monospace().size(12.0).color(Color32::WHITE));
+                    ui.label(RichText::new(*what).size(12.5).color(MUTED));
+                    ui.end_row();
+                }
+            });
+        };
+        egui::ScrollArea::vertical().max_height((screen.height() - 140.0).max(200.0)).show(ui, |ui| {
+            if wide {
+                ui.columns(2, |cols| {
+                    for (screen, keys) in SHORTCUTS {
+                        let col = if *screen == "Player" { 1 } else { 0 };
+                        section(&mut cols[col], screen, keys);
+                    }
+                });
+            } else {
+                for (screen, keys) in SHORTCUTS {
+                    section(ui, screen, keys);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("F1 or Esc to close").small().color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+    });
+    close || modal.should_close()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_prefs_roundtrip() {
+        use super::{parse_view_prefs, view_prefs_text, SortBy, ViewPrefs};
+        for (compact, sort, volume, zoom) in [
+            (true, SortBy::Largest, 0.0, 1.0),
+            (false, SortBy::Oldest, 0.3, 1.5),
+            (false, SortBy::Newest, 1.0, 0.5),
+            (true, SortBy::Name, 0.8, 1.1),
+        ] {
+            let p = ViewPrefs { compact, sort, volume, zoom };
+            let t = view_prefs_text(&p);
+            assert_eq!(parse_view_prefs(&t), p, "{t}");
+        }
+        assert_eq!(parse_view_prefs("garbage"), ViewPrefs::default());
+        assert_eq!(parse_view_prefs("volume=250").volume, 1.0, "borné à 100 %");
+        assert_eq!(parse_view_prefs("zoom=900").zoom, 3.0, "zoom borné");
+        assert_eq!(parse_view_prefs("zoom=10").zoom, 0.5);
+    }
+
     #[test]
     fn compressed_names() {
         assert!(super::is_compressed_name("Clipr_2026-12-01_21-04-12_10MB"));

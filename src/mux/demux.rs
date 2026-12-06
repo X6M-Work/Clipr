@@ -49,7 +49,7 @@ pub fn probe_audio_tracks(path: &std::path::Path) -> AudioTrackPresence {
 }
 
 fn probe_audio_tracks_bytes(data: &[u8]) -> AudioTrackPresence {
-    let r = Reader { b: data };
+    let r = Reader { b: data, total: data.len() as u64 };
     let mut p = 0usize;
     let mut moov = None;
     while p + 8 <= data.len() {
@@ -121,6 +121,9 @@ fn probe_audio_tracks_bytes(data: &[u8]) -> AudioTrackPresence {
 
 struct Reader<'a> {
     b: &'a [u8],
+    /// Taille du fichier entier (borne les compteurs lus dans les tables ;
+    /// `b` peut ne contenir que la boîte `moov`).
+    total: u64,
 }
 
 impl Reader<'_> {
@@ -192,20 +195,214 @@ struct TrackData {
     shift: i64,
 }
 
+/// Démultiplexe tout le fichier.
 pub fn demux(path: &std::path::Path) -> Result<Demuxed> {
-    let data = std::fs::read(path).with_context(|| format!("lecture de {}", path.display()))?;
-    demux_bytes(&data)
+    demux_window(path, None)
+}
+
+/// Démultiplexe en lisant seulement l'index (`moov`) puis, si `window` est
+/// donné (100 ns, `[début, fin)`), uniquement les échantillons utiles : la
+/// vidéo depuis l'image-clé précédant le début jusqu'à l'image-clé suivant la
+/// fin, l'audio correspondant. Une découpe de quelques secondes dans une
+/// session d'une heure ne charge donc que ces quelques secondes en mémoire.
+/// `duration` reste celle du fichier entier.
+pub fn demux_window(path: &std::path::Path, window: Option<(i64, i64)>) -> Result<Demuxed> {
+    let ctx = || format!("lecture de {}", path.display());
+    let file = std::fs::File::open(path).with_context(ctx)?;
+    let total = file.metadata().with_context(ctx)?.len();
+    let mut src = FileSource { file, total, buf: Vec::new() };
+    let moov = src.find_moov().with_context(ctx)?;
+    let r = Reader { b: &moov, total };
+    demux_core(&r, 8, moov.len(), &mut src, window)
+}
+
+/// Cadence nominale de la piste vidéo (images/s), d'après la plus courte durée
+/// d'image de `stts` (hors dernière image, durées < 1/250 s ignorées). Les
+/// clips Clipr sont à cadence variable sur écran figé : la moyenne (celle
+/// que rapporte Media Foundation) peut tomber à 2 i/s alors que les passages
+/// animés sont à 60. Ne lit que l'index (`moov`).
+pub fn nominal_fps(path: &std::path::Path) -> Option<f64> {
+    let file = std::fs::File::open(path).ok()?;
+    let total = file.metadata().ok()?.len();
+    let mut src = FileSource { file, total, buf: Vec::new() };
+    let moov = src.find_moov().ok()?;
+    let r = Reader { b: &moov, total };
+    nominal_fps_in(&r, 8, moov.len())
+}
+
+/// Durée de la piste vidéo (secondes), d'après l'index seul (`moov`).
+pub fn video_duration_s(path: &std::path::Path) -> Option<f64> {
+    let file = std::fs::File::open(path).ok()?;
+    let total = file.metadata().ok()?.len();
+    let mut src = FileSource { file, total, buf: Vec::new() };
+    let moov = src.find_moov().ok()?;
+    let r = Reader { b: &moov, total };
+    let me = moov.len();
+    let movie_ts = match r.child(8, me, b"mvhd").ok()? {
+        Some((s, _)) if r.u8(s).ok()? == 1 => r.u32(s + 20).ok()?,
+        Some((s, _)) => r.u32(s + 12).ok()?,
+        None => 1000,
+    };
+    r.children(8, me).ok()?.into_iter().filter(|c| &c.0 == b"trak").find_map(|(_, s, e)| {
+        let t = parse_trak(&r, s, e, movie_ts).ok()?;
+        matches!(t.codec, Codec::Avc { .. } | Codec::Hevc { .. } | Codec::Av1 { .. })
+            .then(|| t.durations.iter().map(|&d| d as f64).sum::<f64>() / t.timescale.max(1) as f64)
+    })
+}
+
+/// Chapitres Nero (`moov/udta/chpl`) : (début en secondes, titre).
+pub fn chapters(path: &std::path::Path) -> Vec<(f64, String)> {
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(total) = file.metadata().map(|m| m.len()) else { return Vec::new() };
+    let mut src = FileSource { file, total, buf: Vec::new() };
+    let Ok(moov) = src.find_moov() else { return Vec::new() };
+    chapters_in(&moov)
+}
+
+fn chapters_in(moov: &[u8]) -> Vec<(f64, String)> {
+    let r = Reader { b: moov, total: moov.len() as u64 };
+    let Ok(Some((us, ue))) = r.child(8, moov.len(), b"udta") else { return Vec::new() };
+    let Ok(Some((cs, ce))) = r.child(us, ue, b"chpl") else { return Vec::new() };
+    // version/flags (4) [+ réservé (4) en version 1], puis le nombre.
+    let mut p = cs + if moov.get(cs) == Some(&1) { 8 } else { 4 };
+    let Some(&n) = moov.get(p).filter(|_| p < ce) else { return Vec::new() };
+    p += 1;
+    let mut out = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let Ok(t) = r.u64(p) else { break };
+        let Some(&len) = moov.get(p + 8) else { break };
+        let end = p + 9 + len as usize;
+        if end > ce {
+            break;
+        }
+        out.push((t as f64 / TICKS as f64, String::from_utf8_lossy(&moov[p + 9..end]).into_owned()));
+        p = end;
+    }
+    out
+}
+
+fn nominal_fps_in(r: &Reader, ms: usize, me: usize) -> Option<f64> {
+    let movie_ts = match r.child(ms, me, b"mvhd").ok()? {
+        Some((s, _)) if r.u8(s).ok()? == 1 => r.u32(s + 20).ok()?,
+        Some((s, _)) => r.u32(s + 12).ok()?,
+        None => 1000,
+    };
+    for (t, s, e) in r.children(ms, me).ok()? {
+        if &t != b"trak" {
+            continue;
+        }
+        let Ok(t) = parse_trak(r, s, e, movie_ts) else { continue };
+        if !matches!(t.codec, Codec::Avc { .. } | Codec::Hevc { .. } | Codec::Av1 { .. }) {
+            continue;
+        }
+        let floor = (t.timescale as i64 / 250).max(1);
+        let n = t.durations.len().saturating_sub(1);
+        let min = t.durations[..n].iter().copied().filter(|&d| d >= floor).min()?;
+        return Some(t.timescale as f64 / min as f64);
+    }
+    None
 }
 
 /// Démultiplexe un MP4 déjà en mémoire. Ne panique jamais sur une entrée invalide.
+#[cfg(test)]
 pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
-    let r = Reader { b: data };
+    let r = Reader { b: data, total: data.len() as u64 };
     let (ms, me) = r
         .children(0, data.len())?
         .into_iter()
         .find(|c| &c.0 == b"moov")
         .map(|c| (c.1, c.2))
         .context("boîte moov absente")?;
+    demux_core(&r, ms, me, &mut SliceSource(data), None)
+}
+
+/// Accès aux octets des échantillons (fichier en mémoire ou lu à la demande).
+trait SampleSource {
+    fn sample(&mut self, off: u64, size: u32) -> Result<&[u8]>;
+}
+
+#[cfg(test)]
+struct SliceSource<'a>(&'a [u8]);
+
+#[cfg(test)]
+impl SampleSource for SliceSource<'_> {
+    fn sample(&mut self, off: u64, size: u32) -> Result<&[u8]> {
+        let start = usize::try_from(off).ok().context("échantillon hors fichier")?;
+        self.0.get(start..start.saturating_add(size as usize)).context("échantillon hors fichier")
+    }
+}
+
+struct FileSource {
+    file: std::fs::File,
+    total: u64,
+    buf: Vec<u8>,
+}
+
+impl FileSource {
+    fn read_at(&mut self, off: u64, len: usize) -> Result<&[u8]> {
+        use std::os::windows::fs::FileExt;
+        anyhow::ensure!(off.checked_add(len as u64).is_some_and(|e| e <= self.total), "échantillon hors fichier");
+        self.buf.resize(len, 0);
+        let mut done = 0;
+        while done < len {
+            let n = self.file.seek_read(&mut self.buf[done..], off + done as u64)?;
+            anyhow::ensure!(n > 0, "fin de fichier inattendue");
+            done += n;
+        }
+        Ok(&self.buf)
+    }
+
+    /// Parcourt les en-têtes de boîtes de premier niveau et renvoie la boîte
+    /// `moov` complète (en-tête inclus, ramené à 8 octets).
+    fn find_moov(&mut self) -> Result<Vec<u8>> {
+        let mut p = 0u64;
+        while p + 8 <= self.total {
+            let h = self.read_at(p, 16.min((self.total - p) as usize))?.to_vec();
+            let mut size = u32::from_be_bytes(h[0..4].try_into()?) as u64;
+            let t: [u8; 4] = h[4..8].try_into()?;
+            let mut hdr = 8u64;
+            if size == 1 {
+                anyhow::ensure!(h.len() >= 16, "MP4 tronqué");
+                size = u64::from_be_bytes(h[8..16].try_into()?);
+                hdr = 16;
+            } else if size == 0 {
+                size = self.total - p;
+            }
+            anyhow::ensure!(size >= hdr && p + size <= self.total, "boîte {} invalide", String::from_utf8_lossy(&t));
+            if &t == b"moov" {
+                let body = (size - hdr) as usize;
+                // L'index d'une heure de vidéo tient en quelques Mo.
+                anyhow::ensure!(body <= 512 * 1024 * 1024, "boîte moov démesurée");
+                let mut out = Vec::with_capacity(8 + body);
+                out.extend_from_slice(&((8 + body) as u32).to_be_bytes());
+                out.extend_from_slice(b"moov");
+                out.extend_from_slice(self.read_at(p + hdr, body)?);
+                return Ok(out);
+            }
+            p += size;
+        }
+        bail!("boîte moov absente")
+    }
+}
+
+impl SampleSource for FileSource {
+    fn sample(&mut self, off: u64, size: u32) -> Result<&[u8]> {
+        self.read_at(off, size as usize)
+    }
+}
+
+/// Indices `[a, b)` des échantillons vidéo à lire pour couvrir `[s, e)` :
+/// de l'image-clé précédant `s` à l'image-clé suivant `e` (marge sûre même
+/// avec des B-frames, dont l'ordre de décodage diffère de l'affichage).
+fn video_range(pts: &[i64], keys: &[bool], (s, e): (i64, i64)) -> (usize, usize) {
+    let n = pts.len();
+    let a = (0..n).rev().find(|&i| keys[i] && pts[i] <= s).unwrap_or(0);
+    let past = (a..n).find(|&i| pts[i] >= e).unwrap_or(n);
+    let b = (past..n).find(|&i| keys[i]).unwrap_or(n);
+    (a, b)
+}
+
+fn demux_core(r: &Reader, ms: usize, me: usize, src: &mut dyn SampleSource, window: Option<(i64, i64)>) -> Result<Demuxed> {
     let movie_ts = match r.child(ms, me, b"mvhd")? {
         Some((s, _)) if r.u8(s)? == 1 => r.u32(s + 20)?,
         Some((s, _)) => r.u32(s + 12)?,
@@ -215,7 +412,25 @@ pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
     let mut tracks = Vec::new();
     for (t, s, e) in r.children(ms, me)? {
         if &t == b"trak" {
-            tracks.push(parse_trak(&r, s, e, movie_ts)?);
+            tracks.push(parse_trak(r, s, e, movie_ts)?);
+        }
+    }
+
+    let is_video = |c: &Codec| matches!(c, Codec::Avc { .. } | Codec::Hevc { .. } | Codec::Av1 { .. });
+    let to100 = |t: &TrackData, v: i64| (v as i128 * TICKS as i128 / t.timescale as i128) as i64 + t.shift;
+    // Plages à lire : vidéo d'abord (alignée sur les images-clés), l'audio suit.
+    let mut duration = 0;
+    let mut video_sel = None;
+    let mut audio_win = None;
+    if let Some(t) = tracks.iter().find(|t| is_video(&t.codec)) {
+        let pts: Vec<i64> = t.samples.iter().map(|s| to100(t, s.2)).collect();
+        duration = pts.iter().zip(&t.durations).map(|(p, d)| p + to100(t, *d) - t.shift).max().unwrap_or(0);
+        if let Some(w) = window {
+            let keys: Vec<bool> = t.samples.iter().map(|s| s.3).collect();
+            let (a, b) = video_range(&pts, &keys, w);
+            let v_start = pts.get(a).copied().unwrap_or(w.0).min(w.0);
+            video_sel = Some((a, b));
+            audio_win = Some((v_start, w.1.saturating_add(TICKS)));
         }
     }
 
@@ -230,19 +445,21 @@ pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
         audio_rate: 48_000,
         audio_channels: 2,
         audio_asc: Vec::new(),
-        duration: 0,
+        duration,
     };
+    let mut audio_seen = false;
     for t in tracks {
-        let to100 = |v: i64| (v as i128 * TICKS as i128 / t.timescale as i128) as i64 + t.shift;
+        let to100 = |v: i64| to100(&t, v);
+        let (va, vb) = video_sel.unwrap_or((0, t.samples.len()));
         match &t.codec {
             Codec::Avc { width, height, nal_len, sps, pps } if out.video.is_empty() => {
                 out.codec = VideoCodec::H264;
                 out.width = *width;
                 out.height = *height;
                 let sets: Vec<&[u8]> = sps.iter().chain(pps).map(Vec::as_slice).collect();
-                for (i, &(off, size, pts, key)) in t.samples.iter().enumerate() {
-                    let raw = data.get(off as usize..(off as usize).saturating_add(size as usize)).context("échantillon hors fichier")?;
-                    let annexb = length_prefixed_to_annexb(raw, *nal_len, key, &sets)?;
+                for i in va..vb.min(t.samples.len()) {
+                    let (off, size, pts, key) = t.samples[i];
+                    let annexb = length_prefixed_to_annexb(src.sample(off, size)?, *nal_len, key, &sets)?;
                     out.video.push(Packet { data: annexb.into(), pts: to100(pts), duration: to100(t.durations[i]) - t.shift, key });
                 }
             }
@@ -251,9 +468,9 @@ pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
                 out.width = *width;
                 out.height = *height;
                 let sets: Vec<&[u8]> = param_sets.iter().map(Vec::as_slice).collect();
-                for (i, &(off, size, pts, key)) in t.samples.iter().enumerate() {
-                    let raw = data.get(off as usize..(off as usize).saturating_add(size as usize)).context("échantillon hors fichier")?;
-                    let annexb = length_prefixed_to_annexb(raw, *nal_len, key, &sets)?;
+                for i in va..vb.min(t.samples.len()) {
+                    let (off, size, pts, key) = t.samples[i];
+                    let annexb = length_prefixed_to_annexb(src.sample(off, size)?, *nal_len, key, &sets)?;
                     out.video.push(Packet { data: annexb.into(), pts: to100(pts), duration: to100(t.durations[i]) - t.shift, key });
                 }
             }
@@ -261,8 +478,9 @@ pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
                 out.codec = VideoCodec::Av1;
                 out.width = *width;
                 out.height = *height;
-                for (i, &(off, size, pts, key)) in t.samples.iter().enumerate() {
-                    let raw = data.get(off as usize..(off as usize).saturating_add(size as usize)).context("échantillon hors fichier")?;
+                for i in va..vb.min(t.samples.len()) {
+                    let (off, size, pts, key) = t.samples[i];
+                    let raw = src.sample(off, size)?;
                     let bytes: Arc<[u8]> = if key && !config_obus.is_empty() && super::avc::av1_sequence_header(raw).is_none() {
                         let mut v = Vec::with_capacity(config_obus.len() + raw.len());
                         v.extend_from_slice(config_obus);
@@ -275,11 +493,12 @@ pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
                 }
             }
             Codec::Aac { rate, channels, asc } => {
-                let first = out.audio.is_empty();
+                let first = !audio_seen;
                 if !first && (*rate != out.audio_rate || *channels != out.audio_channels || *asc != out.audio_asc) {
                     continue;
                 }
                 let dst = if first {
+                    audio_seen = true;
                     out.audio_rate = *rate;
                     out.audio_channels = *channels;
                     out.audio_asc = asc.clone();
@@ -292,20 +511,25 @@ pub fn demux_bytes(data: &[u8]) -> Result<Demuxed> {
                     continue;
                 };
                 for (i, &(off, size, pts, _)) in t.samples.iter().enumerate() {
-                    let raw = data.get(off as usize..(off as usize).saturating_add(size as usize)).context("échantillon hors fichier")?;
-                    dst.push(Packet {
-                        data: Arc::from(raw),
-                        pts: to100(pts),
-                        duration: to100(t.durations[i]) - t.shift,
-                        key: true,
-                    });
+                    let (pts, duration) = (to100(pts), to100(t.durations[i]) - t.shift);
+                    if let Some((a, b)) = audio_win {
+                        if pts + duration <= a {
+                            continue;
+                        }
+                        if pts >= b {
+                            break;
+                        }
+                    }
+                    dst.push(Packet { data: Arc::from(src.sample(off, size)?), pts, duration, key: true });
                 }
             }
             _ => {}
         }
     }
     anyhow::ensure!(!out.video.is_empty(), "aucune piste vidéo exploitable");
-    out.duration = out.video.last().map_or(0, |p| p.pts + p.duration);
+    if out.duration == 0 {
+        out.duration = out.video.last().map_or(0, |p| p.pts + p.duration);
+    }
     Ok(out)
 }
 
@@ -349,7 +573,7 @@ fn parse_trak(r: &Reader, s: usize, e: usize, movie_ts: u32) -> Result<TrackData
     let (zs, _) = tbl(b"stsz")?.context("stsz absent")?;
     let uniform = r.u32(zs + 4)?;
     let count = r.u32(zs + 8)? as usize;
-    anyhow::ensure!(count <= r.b.len(), "nombre d'échantillons incohérent ({count})");
+    anyhow::ensure!(count as u64 <= r.total, "nombre d'échantillons incohérent ({count})");
     let mut sizes = Vec::with_capacity(count);
     for i in 0..count {
         sizes.push(if uniform != 0 { uniform } else { r.u32(zs + 12 + 4 * i)? });
@@ -588,6 +812,90 @@ mod tests {
     }
 
     #[test]
+    fn nominal_fps_ignores_static_gaps() {
+        // Clip à cadence variable : 1 s animée à 60 i/s, puis 4 s figées (2 i/s).
+        let mut pts: Vec<i64> = (0..60).map(|i| i * TICKS / 60).collect();
+        pts.extend((0..8).map(|i| TICKS + i * TICKS / 2));
+        let video: Vec<Packet> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let mut d = Vec::new();
+                if i == 0 {
+                    d.extend_from_slice(&[0, 0, 0, 1, 0x67, 100, 0, 40, 0xAB, 0, 0, 0, 1, 0x68, 0xCE, 0x3C]);
+                }
+                d.extend_from_slice(&[0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, i as u8 | 1, 0x80]);
+                Packet { data: d.into(), pts: p, duration: TICKS / 60, key: i == 0 }
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!("clipr_vfr_{}.mp4", std::process::id()));
+        write_mp4(
+            &path,
+            &Snapshot { video, ..Default::default() },
+            &VideoTrack { width: 1280, height: 720, skip: 0, codec: VideoCodec::H264 },
+            None,
+        )
+        .unwrap();
+        let fps = super::nominal_fps(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(fps.is_some_and(|f| (f - 60.0).abs() < 0.1), "{fps:?}");
+        assert!(super::nominal_fps(std::path::Path::new("absent.mp4")).is_none());
+    }
+
+    #[test]
+    fn window_reads_only_needed_gops() {
+        // 6 s à 60 i/s, image-clé chaque seconde, audio continu.
+        let video: Vec<Packet> = (0..360)
+            .map(|i| {
+                let mut d = Vec::new();
+                if i % 60 == 0 {
+                    d.extend_from_slice(&[0, 0, 0, 1, 0x67, 100, 0, 40, 0xAB, 0, 0, 0, 1, 0x68, 0xCE, 0x3C]);
+                }
+                d.extend_from_slice(&[0, 0, 0, 1, if i % 60 == 0 { 0x65 } else { 0x41 }, i as u8 | 1, (i >> 8) as u8 | 0x80]);
+                Packet { data: d.into(), pts: i * TICKS / 60, duration: TICKS / 60, key: i % 60 == 0 }
+            })
+            .collect();
+        let ad = 1024 * TICKS / 48_000;
+        let audio: Vec<Packet> =
+            (0..282).map(|i| Packet { data: vec![0x21, i as u8].into(), pts: i * ad, duration: ad, key: true }).collect();
+        let path = std::env::temp_dir().join(format!("clipr_window_{}.mp4", std::process::id()));
+        let at = AudioTrack { sample_rate: 48_000, channels: 2, asc: vec![0x11, 0x90], priming: 0, bitrate: 160_000 };
+        write_mp4(
+            &path,
+            &Snapshot { video, audio, ..Default::default() },
+            &VideoTrack { width: 1280, height: 720, skip: 0, codec: VideoCodec::H264 },
+            Some(&at),
+        )
+        .unwrap();
+        let full = demux(&path).unwrap();
+        let w = super::demux_window(&path, Some((25 * TICKS / 10, 35 * TICKS / 10))).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // De l'image-clé de 2 s à celle de 4 s (exclue) : 2 GOP sur 6.
+        assert_eq!(w.video.len(), 120);
+        assert!(w.video[0].key);
+        assert_eq!(w.video[0].pts, full.video[120].pts);
+        assert_eq!(w.video[119].data, full.video[239].data);
+        assert_eq!(w.duration, full.duration);
+        // Audio : de 2 s jusqu'à la fin demandée + 1 s de marge.
+        assert!(w.audio.first().unwrap().pts + ad > w.video[0].pts);
+        assert!(w.audio.first().unwrap().pts <= w.video[0].pts);
+        assert!(w.audio.last().unwrap().pts < 45 * TICKS / 10);
+        assert!(w.audio.len() < full.audio.len() / 2);
+        let i = full.audio.iter().position(|a| a.pts == w.audio[0].pts).unwrap();
+        assert_eq!(w.audio[0].data, full.audio[i].data);
+    }
+
+    #[test]
+    fn video_range_aligns_on_keys() {
+        let pts: Vec<i64> = (0..10).collect();
+        let keys: Vec<bool> = (0..10).map(|i| i % 3 == 0).collect();
+        assert_eq!(super::video_range(&pts, &keys, (4, 5)), (3, 6));
+        assert_eq!(super::video_range(&pts, &keys, (0, 100)), (0, 10));
+        assert_eq!(super::video_range(&pts, &keys, (7, 9)), (6, 9));
+    }
+
+    #[test]
     fn roundtrip_hevc_and_av1() {
         // HEVC roundtrip
         let hevc_video: Vec<Packet> = (0..10)
@@ -705,7 +1013,7 @@ mod tests {
         let at = AudioTrack { sample_rate: 48_000, channels: 2, asc: vec![0x11, 0x90], priming: 0, bitrate: 160_000 };
         write_mp4(
             &path,
-            &Snapshot { video, audio: mk(0x21), game: mk(0x33), mic: mk(0x42) },
+            &Snapshot { video, audio: mk(0x21), game: mk(0x33), mic: mk(0x42), pins: Vec::new() },
             &VideoTrack { width: 640, height: 360, skip: 0, codec: VideoCodec::H264 },
             Some(&at),
         )

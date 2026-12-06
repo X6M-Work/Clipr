@@ -10,29 +10,46 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-fn stream(path: &Path) -> PathBuf {
+/// Flux NTFS secondaire `name` du fichier (`clip.mp4:name`).
+pub(crate) fn stream(path: &Path, name: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
-    s.push(":clipr.favorite");
+    s.push(":");
+    s.push(name);
     PathBuf::from(s)
 }
 
+/// Écrit (`Some`) ou retire (`None`) le flux `name` du fichier, en gardant sa
+/// date de modification.
+pub(crate) fn write_stream(path: &Path, name: &str, data: Option<&[u8]>) -> Result<()> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).context("lecture du clip")?;
+    match data {
+        Some(d) => std::fs::write(stream(path, name), d).context("écriture de la marque (disque NTFS requis)")?,
+        None => std::fs::remove_file(stream(path, name)).context("retrait de la marque")?,
+    }
+    // Accès aux seuls attributs (date) : permis même quand le lecteur ou
+    // l'Explorateur ont le clip ouvert, et sans toucher au contenu.
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    std::fs::File::options()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .share_mode(7) // lecture | écriture | suppression
+        .open(path)
+        .context("ouverture du clip pour sa date")?
+        .set_modified(modified)?;
+    Ok(())
+}
+
+const FAVORITE: &str = "clipr.favorite";
+
 pub fn is_favorite(path: &Path) -> bool {
-    std::fs::metadata(stream(path)).is_ok()
+    std::fs::metadata(stream(path, FAVORITE)).is_ok()
 }
 
 pub fn set_favorite(path: &Path, on: bool) -> Result<()> {
     if on == is_favorite(path) {
         return Ok(());
     }
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).context("lecture du clip")?;
-    if on {
-        std::fs::write(stream(path), b"1").context("marquage du favori (disque NTFS requis)")?;
-    } else {
-        std::fs::remove_file(stream(path)).context("retrait du favori")?;
-    }
-    // Ouverture en écriture sans troncature, uniquement pour la date.
-    std::fs::File::options().write(true).open(path)?.set_modified(modified)?;
-    Ok(())
+    write_stream(path, FAVORITE, on.then_some(b"1".as_slice()))
 }
 
 #[cfg(test)]

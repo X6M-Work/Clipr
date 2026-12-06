@@ -16,7 +16,12 @@ pub struct AacFrame {
 
 pub struct AacEncoder {
     transform: IMFTransform,
-    out_size: u32,
+    /// Échantillon d'entrée réutilisé et son buffer (agrandi si besoin).
+    in_sample: IMFSample,
+    in_buf: IMFMediaBuffer,
+    in_cap: u32,
+    /// Échantillon de sortie réutilisé (`None` si le MFT fournit les siens).
+    out_sample: Option<IMFSample>,
 }
 
 impl AacEncoder {
@@ -51,7 +56,22 @@ impl AacEncoder {
             let info = transform.GetOutputStreamInfo(0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Self { transform, out_size: info.cbSize.max(8192) })
+            let provides = info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32
+                != 0;
+            let out_sample = if provides {
+                None
+            } else {
+                let s = MFCreateSample()?;
+                s.AddBuffer(&MFCreateMemoryBuffer(info.cbSize.max(8192))?)?;
+                Some(s)
+            };
+            // 1024 trames (une trame AAC) par défaut ; agrandi au premier bloc plus long.
+            let in_cap = (1024 * CHANNELS * 2) as u32;
+            let in_buf = MFCreateMemoryBuffer(in_cap)?;
+            let in_sample = MFCreateSample()?;
+            in_sample.AddBuffer(&in_buf)?;
+            Ok(Self { transform, in_sample, in_buf, in_cap, out_sample })
         }
     }
 
@@ -70,19 +90,27 @@ impl AacEncoder {
         let bytes = pcm.len() * 2;
         let frames = (pcm.len() / CHANNELS) as i64;
         // SAFETY: on copie `bytes` octets dans un buffer MF d'au moins cette
-        // taille, entre Lock et Unlock.
+        // taille (`in_cap`), entre Lock et Unlock. Le buffer est réutilisé : le
+        // bloc précédent a été entièrement consommé, car `drain_output` vide le
+        // MFT jusqu'à MF_E_TRANSFORM_NEED_MORE_INPUT après chaque ProcessInput.
         unsafe {
-            let buf = MFCreateMemoryBuffer(bytes as u32)?;
+            if bytes as u32 > self.in_cap {
+                let buf = MFCreateMemoryBuffer(bytes as u32)?;
+                self.in_sample.RemoveAllBuffers()?;
+                self.in_sample.AddBuffer(&buf)?;
+                self.in_buf = buf;
+                self.in_cap = bytes as u32;
+            }
+            let buf = &self.in_buf;
             let mut ptr = std::ptr::null_mut();
             buf.Lock(&mut ptr, None, None)?;
             std::ptr::copy_nonoverlapping(pcm.as_ptr() as *const u8, ptr, bytes);
             buf.Unlock()?;
             buf.SetCurrentLength(bytes as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buf)?;
+            let sample = &self.in_sample;
             sample.SetSampleTime(pts)?;
             sample.SetSampleDuration(frames * crate::clock::TICKS_PER_SEC / RATE)?;
-            self.transform.ProcessInput(0, &sample, 0).context("AAC ProcessInput")?;
+            self.transform.ProcessInput(0, sample, 0).context("AAC ProcessInput")?;
         }
         self.drain_output(out)
     }
@@ -91,11 +119,14 @@ impl AacEncoder {
         loop {
             // SAFETY: voir H264Encoder::pull (mêmes règles pour les ManuallyDrop).
             unsafe {
-                let s = MFCreateSample()?;
-                s.AddBuffer(&MFCreateMemoryBuffer(self.out_size)?)?;
+                // Échantillon de sortie réutilisé : longueur remise à zéro, ses
+                // octets sont copiés dans un Arc par `sample_bytes` avant le tour suivant.
+                if let Some(s) = &self.out_sample {
+                    s.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                }
                 let mut db = [MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(Some(s)),
+                    pSample: std::mem::ManuallyDrop::new(self.out_sample.clone()),
                     dwStatus: 0,
                     pEvents: std::mem::ManuallyDrop::new(None),
                 }];

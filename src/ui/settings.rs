@@ -69,6 +69,7 @@ pub struct SettingsView {
     saved: Config,
     tab: SettingsTab,
     autostart: bool,
+    open_with: bool,
     start_menu: bool,
     /// Date du fichier de config lors de la dernière lecture.
     disk_mtime: Option<std::time::SystemTime>,
@@ -76,7 +77,12 @@ pub struct SettingsView {
     capturing_hotkey: Option<u8>,
     /// Touche Push-to-Talk en cours de saisie (clavier ou bouton souris).
     capturing_ptt: bool,
-    /// Écrans branchés, relus à l'ouverture de la page.
+    /// Listes matérielles chargées à la première ouverture de leur onglet
+    /// (énumérer GPU, codecs et périphériques audio coûte du temps et de la
+    /// mémoire, inutile si la page Réglages n'est jamais ouverte).
+    hardware_loaded: bool,
+    audio_loaded: bool,
+    /// Écrans branchés.
     monitors: Vec<crate::sys::capture::MonitorDesc>,
     /// Codecs vidéo matériels disponibles sur ce GPU.
     hw_codecs: Vec<VideoCodec>,
@@ -86,6 +92,8 @@ pub struct SettingsView {
     /// Applications ouvertes (pour le sélecteur multi-app audio).
     running_apps: Vec<String>,
     new_audio_app: String,
+    new_always_game: String,
+    new_never_game: String,
     /// Connexion OAuth YouTube en cours (récepteur du refresh_token + flag d'annulation).
     yt_auth: Option<(std::sync::mpsc::Receiver<anyhow::Result<String>>, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 }
@@ -97,18 +105,28 @@ impl SettingsView {
             saved: cfg,
             tab: SettingsTab::Recording,
             autostart: crate::sys::shell::autostart_enabled(),
+            open_with: crate::sys::shell::open_with_enabled(),
             start_menu: crate::sys::shell::start_menu_enabled(),
             disk_mtime: None,
             capturing_hotkey: None,
             capturing_ptt: false,
-            monitors: crate::sys::capture::monitors(),
-            hw_codecs: crate::sys::h264::available_hw_codecs(),
-            output_devices: crate::sys::wasapi::list_devices(false),
-            mic_devices: crate::sys::wasapi::list_devices(true),
-            running_apps: crate::sys::game::list_running_apps(),
+            hardware_loaded: false,
+            audio_loaded: false,
+            monitors: Vec::new(),
+            hw_codecs: Vec::new(),
+            output_devices: Vec::new(),
+            mic_devices: Vec::new(),
+            running_apps: Vec::new(),
             new_audio_app: String::new(),
+            new_always_game: String::new(),
+            new_never_game: String::new(),
             yt_auth: None,
         }
+    }
+
+    /// Un raccourci est en cours de saisie : toutes les touches lui reviennent.
+    pub fn capturing_key(&self) -> bool {
+        self.capturing_hotkey.is_some() || self.capturing_ptt
     }
 
     pub fn saved(&self) -> &Config {
@@ -233,8 +251,12 @@ impl SettingsView {
                             self.draft = self.saved.clone();
                             self.capturing_hotkey = None;
                         }
-                        if ui.button("Reset to defaults").clicked() {
-                            self.draft = Config::default();
+                        if ui
+                            .button("Reset to defaults")
+                            .on_hover_text("Keeps your clips folder and upload accounts (webhook, Catbox, YouTube) — click Save to apply")
+                            .clicked()
+                        {
+                            self.draft = self.draft.defaults_keeping_accounts();
                             self.capturing_hotkey = None;
                         }
                     });
@@ -245,6 +267,11 @@ impl SettingsView {
     }
 
     fn recording_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.hardware_loaded {
+            self.hardware_loaded = true;
+            self.monitors = crate::sys::capture::monitors();
+            self.hw_codecs = crate::sys::h264::available_hw_codecs();
+        }
         section(ui, "Quick preset", |ui| {
             let gap = 10.0;
             let card_w = ((ui.available_width() - gap * 2.0) / 3.0).max(160.0);
@@ -267,6 +294,24 @@ impl SettingsView {
             row(ui, "Replay duration", |ui| {
                 ui.add(egui::Slider::new(&mut self.draft.buffer_seconds, 5..=300).suffix(" s"));
             });
+            row(ui, "Keep recording after hotkey", |ui| {
+                for s in [0u32, 3, 5, 10] {
+                    let label = if s == 0 { "Off".to_string() } else { format!("+{s} s") };
+                    if pill_choice(ui, self.draft.clip_after_seconds == s, &label) {
+                        self.draft.clip_after_seconds = s;
+                    }
+                }
+            });
+            if self.draft.clip_after_seconds > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "Clips keep the full replay before the hotkey plus {} s after it (saved once that time has passed).",
+                        self.draft.clip_after_seconds
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            }
             row(ui, "Frame rate", |ui| {
                 for fps in [30u32, 60, 120] {
                     if pill_choice(ui, self.draft.fps == fps, &format!("{fps} fps")) {
@@ -365,10 +410,69 @@ impl SettingsView {
             }
         });
 
+        section(ui, "Replay storage", |ui| {
+            ui.checkbox(&mut self.draft.replay_on_disk, "Keep the replay buffer on disk instead of in RAM");
+            let tracks = if self.draft.separate_mic_track && self.draft.system_audio && self.draft.microphone { 3 } else { 1 };
+            let kbps = self.draft.video_bitrate_kbps as f64 + (self.draft.audio_bitrate_kbps * tracks) as f64;
+            let ram_mb = kbps * 1000.0 / 8.0 * self.draft.buffer_seconds as f64 / 1e6;
+            let gb_per_hour = kbps * 1000.0 / 8.0 * 3600.0 / 1e9;
+            ui.label(
+                RichText::new(format!(
+                    "Saves about {ram_mb:.0} MB of RAM at the current settings, but writes about {gb_per_hour:.1} GB per hour of recording to the temp folder (SSD wear). Switching empties the replay buffer.",
+                ))
+                .small()
+                .color(MUTED),
+            );
+        });
+
+        section(ui, "Full session recording", |ui| {
+            ui.checkbox(&mut self.draft.replay_during_session, "Keep a separate replay buffer while recording a full session");
+            ui.label(
+                RichText::new(
+                    "Off: during a full session, the save-clip hotkey reads the last seconds back from the session file instead of keeping a second copy, saving the replay buffer's memory.",
+                )
+                .small()
+                .color(MUTED),
+            );
+        });
+
         section(ui, "Game detection & overlay", |ui| {
             ui.checkbox(&mut self.draft.auto_record_games, "Auto-record only when a game is running");
             ui.label(
                 RichText::new("Starts replay automatically when a fullscreen/borderless game launches, and stops 5 s after leaving it.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.add_space(4.0);
+            row(ui, "Always a game", |ui| {
+                app_list(
+                    ui,
+                    "always_games",
+                    &mut self.draft.always_games,
+                    &mut self.running_apps,
+                    &mut self.new_always_game,
+                    "e.g. Minecraft",
+                    "Detected even in a window (games you don't play fullscreen).",
+                );
+            });
+            row(ui, "Never a game", |ui| {
+                app_list(
+                    ui,
+                    "never_games",
+                    &mut self.draft.never_games,
+                    &mut self.running_apps,
+                    &mut self.new_never_game,
+                    "e.g. PotPlayerMini64",
+                    "Fullscreen apps that aren't games (video players, viewers…).",
+                );
+            });
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.draft.pause_when_locked, "Pause the replay while Windows is locked")
+                .on_hover_text("Resumes when you unlock. A full recording in progress is never paused.");
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.draft.auto_session_games, "Full-record whole game sessions automatically");
+            ui.label(
+                RichText::new("Starts a full recording when a game launches and saves it when the game closes (Alt-Tabs don't end it). Uses disk space: about 1 GB per 15 min at 10 Mbps.")
                     .small()
                     .color(MUTED),
             );
@@ -390,6 +494,12 @@ impl SettingsView {
     }
 
     fn audio_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.audio_loaded {
+            self.audio_loaded = true;
+            self.output_devices = crate::sys::wasapi::list_devices(false);
+            self.mic_devices = crate::sys::wasapi::list_devices(true);
+            self.running_apps = crate::sys::game::list_running_apps();
+        }
         section(ui, "Audio sources", |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.draft.system_audio, "System audio (game, Discord, music…)");
@@ -436,56 +546,15 @@ impl SettingsView {
             if self.draft.system_audio && self.draft.game_audio_only {
                 ui.add_space(4.0);
                 row(ui, "Also include apps", |ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let mut remove_idx = None;
-                            for (i, app) in self.draft.extra_audio_apps.iter().enumerate() {
-                                let chip = egui::Button::new(RichText::new(format!("{app}  ×")).small().color(Color32::WHITE))
-                                    .fill(Color32::from_rgb(28, 28, 35))
-                                    .stroke(Stroke::new(1.0, BORDER_HOVER))
-                                    .corner_radius(CornerRadius::same(12));
-                                if ui.add(chip).clicked() {
-                                    remove_idx = Some(i);
-                                }
-                            }
-                            if let Some(i) = remove_idx {
-                                self.draft.extra_audio_apps.remove(i);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("pick_extra_audio_app")
-                                .selected_text("Add running app…")
-                                .width(175.0)
-                                .show_ui(ui, |ui| {
-                                    for app in self.running_apps.clone() {
-                                        if !self.draft.extra_audio_apps.iter().any(|x| x.eq_ignore_ascii_case(&app))
-                                            && ui.selectable_label(false, &app).clicked()
-                                        {
-                                            self.draft.extra_audio_apps.push(app);
-                                        }
-                                    }
-                                });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.new_audio_app)
-                                    .hint_text("e.g. Discord")
-                                    .desired_width(130.0),
-                            );
-                            if ui.button("Add").clicked() {
-                                let clean = self.new_audio_app.trim().trim_end_matches(".exe").to_string();
-                                if !clean.is_empty()
-                                    && !self.draft.extra_audio_apps.iter().any(|x| x.eq_ignore_ascii_case(&clean))
-                                {
-                                    self.draft.extra_audio_apps.push(clean);
-                                }
-                                self.new_audio_app.clear();
-                            }
-                        });
-                        ui.label(
-                            RichText::new("Include voice chat apps (e.g. Discord) alongside your game while keeping Spotify/browser out.")
-                                .small()
-                                .color(MUTED),
-                        );
-                    });
+                    app_list(
+                        ui,
+                        "extra_audio_app",
+                        &mut self.draft.extra_audio_apps,
+                        &mut self.running_apps,
+                        &mut self.new_audio_app,
+                        "e.g. Discord",
+                        "Include voice chat apps (e.g. Discord) alongside your game while keeping Spotify/browser out.",
+                    );
                 });
             }
             row(ui, "System volume", |ui| {
@@ -607,6 +676,9 @@ impl SettingsView {
                         &self.draft.screenshot_hotkey,
                         &self.draft.mic_hotkey,
                         &self.draft.record_hotkey,
+                        &self.draft.bookmark_hotkey,
+                        &self.draft.short_clip_hotkey,
+                        &self.draft.pause_hotkey,
                     ];
                     let taken = all.iter().enumerate().any(|(i, k)| i != which as usize && **k == h);
                     match h.parse::<global_hotkey::hotkey::HotKey>() {
@@ -614,7 +686,10 @@ impl SettingsView {
                         Ok(_) if which == 0 => self.draft.hotkey = h,
                         Ok(_) if which == 1 => self.draft.screenshot_hotkey = h,
                         Ok(_) if which == 2 => self.draft.mic_hotkey = h,
-                        Ok(_) => self.draft.record_hotkey = h,
+                        Ok(_) if which == 3 => self.draft.record_hotkey = h,
+                        Ok(_) if which == 4 => self.draft.bookmark_hotkey = h,
+                        Ok(_) if which == 5 => self.draft.short_clip_hotkey = h,
+                        Ok(_) => self.draft.pause_hotkey = h,
                         Err(e) => toasts.err(format!("Unsupported hotkey ({h}): {e}")),
                     }
                 }
@@ -627,16 +702,22 @@ impl SettingsView {
         section(ui, "Global hotkeys", |ui| {
             for (which, label) in [
                 (0u8, "Save clip"),
-                (1u8, "Take screenshot (PNG)"),
+                (1u8, "Take screenshot"),
                 (2u8, "Toggle microphone"),
                 (3u8, "Start / stop full recording"),
+                (4u8, "Bookmark (chapter in full recording)"),
+                (5u8, "Save short clip (last seconds only)"),
+                (6u8, "Pause / resume recording"),
             ] {
                 row(ui, label, |ui| {
                     let current = match which {
                         0 => &self.draft.hotkey,
                         1 => &self.draft.screenshot_hotkey,
                         2 => &self.draft.mic_hotkey,
-                        _ => &self.draft.record_hotkey,
+                        3 => &self.draft.record_hotkey,
+                        4 => &self.draft.bookmark_hotkey,
+                        5 => &self.draft.short_clip_hotkey,
+                        _ => &self.draft.pause_hotkey,
                     };
                     let active = self.capturing_hotkey == Some(which);
                     let text = if active {
@@ -669,10 +750,47 @@ impl SettingsView {
                         match which {
                             1 => self.draft.screenshot_hotkey.clear(),
                             2 => self.draft.mic_hotkey.clear(),
-                            _ => self.draft.record_hotkey.clear(),
+                            3 => self.draft.record_hotkey.clear(),
+                            4 => self.draft.bookmark_hotkey.clear(),
+                            5 => self.draft.short_clip_hotkey.clear(),
+                            _ => self.draft.pause_hotkey.clear(),
                         }
                     }
                 });
+            }
+            row(ui, "Screenshot format", |ui| {
+                use crate::config::ScreenshotFormat;
+                for (f, label) in [(ScreenshotFormat::Png, "PNG"), (ScreenshotFormat::Jpg, "JPG")] {
+                    if pill_choice(ui, self.draft.screenshot_format == f, label) {
+                        self.draft.screenshot_format = f;
+                    }
+                }
+                let note = match self.draft.screenshot_format {
+                    ScreenshotFormat::Png => "lossless; a 4K game screenshot is often 5–15 MB",
+                    ScreenshotFormat::Jpg => "much smaller for game scenes (not for plain desktop or text)",
+                };
+                ui.label(RichText::new(note).small().color(MUTED));
+            });
+            row(ui, "Copy screenshots", |ui| {
+                ui.checkbox(&mut self.draft.copy_screenshots, "Also copy each screenshot to the clipboard")
+                    .on_hover_text("Ready to paste with Ctrl+V in Discord, a mail, Explorer…");
+            });
+            row(ui, "Short clip length", |ui| {
+                for k in [10u32, 15, 30, 60] {
+                    if pill_choice(ui, self.draft.short_clip_seconds == k, &format!("{k} s")) {
+                        self.draft.short_clip_seconds = k;
+                    }
+                }
+            });
+            if !self.draft.short_clip_hotkey.is_empty() && self.draft.short_clip_seconds >= self.draft.buffer_seconds {
+                ui.label(
+                    RichText::new(format!(
+                        "The replay only keeps {} s, so short clips will be as long as normal ones.",
+                        self.draft.buffer_seconds
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
             }
             ui.add_space(4.0);
             ui.label(
@@ -708,6 +826,31 @@ impl SettingsView {
                     self.draft.output_dir = crate::paths::default_output_dir();
                 }
             });
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.draft.folder_per_game, "One subfolder per game")
+                .on_hover_text(r"Clips, screenshots and full recordings of a game go to <clips folder>\<game>. The library still shows everything.");
+            if self.draft.folder_per_game
+                && ui
+                    .small_button("Sort existing clips into game folders")
+                    .on_hover_text("Moves Clipr recordings already in the clips folder into their game's subfolder (clips without a game stay put)")
+                    .clicked()
+            {
+                match crate::paths::organize_by_game(&self.draft.output_dir) {
+                    (n, None) => toasts.ok(format!("{n} file(s) moved into game folders")),
+                    (n, Some(e)) => toasts.err(format!("{n} moved, then: {e}")),
+                }
+            }
+            if !self.draft.folder_per_game
+                && ui
+                    .small_button("Move clips out of game folders")
+                    .on_hover_text("Moves videos and screenshots from Clipr's game subfolders back to the clips folder (other subfolders are left alone)")
+                    .clicked()
+            {
+                match crate::paths::flatten_game_folders(&self.draft.output_dir) {
+                    (n, None) => toasts.ok(format!("{n} file(s) moved to the clips folder")),
+                    (n, Some(e)) => toasts.err(format!("{n} moved, then: {e}")),
+                }
+            }
             ui.add_space(8.0);
             row(ui, "Maximum storage", |ui| {
                 let mut limited = self.draft.max_storage_gb > 0;
@@ -718,7 +861,16 @@ impl SettingsView {
                     ui.add(egui::Slider::new(&mut self.draft.max_storage_gb, 1..=500).logarithmic(true).suffix(" GB"));
                 }
             });
-            if self.draft.max_storage_gb > 0 {
+            row(ui, "Delete clips after", |ui| {
+                let mut limited = self.draft.max_age_days > 0;
+                if ui.checkbox(&mut limited, "Limit").changed() {
+                    self.draft.max_age_days = if limited { 30 } else { 0 };
+                }
+                if limited {
+                    ui.add(egui::Slider::new(&mut self.draft.max_age_days, 1..=365).logarithmic(true).suffix(" days"));
+                }
+            });
+            if self.draft.max_storage_gb > 0 || self.draft.max_age_days > 0 {
                 ui.label(
                     RichText::new("Older clips (excluding favorites) are moved to the Recycle Bin automatically.")
                         .small()
@@ -762,6 +914,7 @@ impl SettingsView {
                     row(ui, "Userhash (optional)", |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft.upload_userhash)
+                                .password(true)
                                 .hint_text("Leave empty for anonymous upload")
                                 .desired_width(300.0),
                         );
@@ -777,6 +930,7 @@ impl SettingsView {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.draft.upload_url)
                                 .hint_text("https://discord.com/api/webhooks/…")
+                                .password(true)
                                 .desired_width(380.0),
                         );
                     });
@@ -884,6 +1038,19 @@ impl SettingsView {
                     }
                 }
             }
+            if ui
+                .checkbox(&mut self.open_with, "Show Clipr in \"Open with\" for MP4 videos and images")
+                .on_hover_text("Right-click a clip or screenshot in File Explorer → Open with → Clipr (opens it in the library window)")
+                .changed()
+            {
+                match crate::sys::shell::set_open_with(self.open_with) {
+                    Ok(()) => toasts.ok(if self.open_with { "Clipr added to \"Open with\"" } else { "Clipr removed from \"Open with\"" }),
+                    Err(e) => {
+                        self.open_with = !self.open_with;
+                        toasts.err(format!("{e:#}"));
+                    }
+                }
+            }
             if ui.checkbox(&mut self.autostart, "Launch Clipr on Windows startup (background)").changed() {
                 match crate::sys::shell::set_autostart(self.autostart) {
                     Ok(()) => toasts.ok(if self.autostart { "Autostart enabled" } else { "Autostart disabled" }),
@@ -906,6 +1073,15 @@ impl SettingsView {
                 .monospace()
                 .color(MUTED),
             );
+            ui.horizontal(|ui| {
+                let log = app_dir.join("clipr.log");
+                if ui.add_enabled(log.is_file(), egui::Button::new("Open log")).clicked() {
+                    crate::sys::shell_open(&log);
+                }
+                if ui.button("Show in folder").on_hover_text("Config, log and caches").clicked() {
+                    crate::sys::shell_open(app_dir);
+                }
+            });
         });
     }
 }
@@ -987,6 +1163,57 @@ fn pill_choice(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
         .stroke(if selected { Stroke::new(1.4, ACCENT) } else { Stroke::new(1.0, BORDER) })
         .corner_radius(CornerRadius::same(8));
     ui.add(btn).clicked()
+}
+
+/// Liste d'exécutables modifiable : puces (clic = retirer), ajout depuis les
+/// applis ouvertes (listées à la première ouverture du menu) ou par nom.
+fn app_list(
+    ui: &mut egui::Ui,
+    id: &str,
+    list: &mut Vec<String>,
+    running: &mut Vec<String>,
+    new_name: &mut String,
+    hint: &str,
+    help: &str,
+) {
+    ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut remove_idx = None;
+            for (i, app) in list.iter().enumerate() {
+                let chip = egui::Button::new(RichText::new(format!("{app}  ×")).small().color(Color32::WHITE))
+                    .fill(Color32::from_rgb(28, 28, 35))
+                    .stroke(Stroke::new(1.0, BORDER_HOVER))
+                    .corner_radius(CornerRadius::same(12));
+                if ui.add(chip).on_hover_text("Remove").clicked() {
+                    remove_idx = Some(i);
+                }
+            }
+            if let Some(i) = remove_idx {
+                list.remove(i);
+            }
+        });
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(("pick_app", id)).selected_text("Add running app…").width(175.0).show_ui(ui, |ui| {
+                if running.is_empty() {
+                    *running = crate::sys::game::list_running_apps();
+                }
+                for app in running.iter() {
+                    if !list.iter().any(|x| x.eq_ignore_ascii_case(app)) && ui.selectable_label(false, app).clicked() {
+                        list.push(app.clone());
+                    }
+                }
+            });
+            ui.add(egui::TextEdit::singleline(new_name).hint_text(hint).desired_width(130.0));
+            if ui.button("Add").clicked() {
+                let clean = new_name.trim().trim_end_matches(".exe").to_string();
+                if !clean.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(&clean)) {
+                    list.push(clean);
+                }
+                new_name.clear();
+            }
+        });
+        ui.label(RichText::new(help).small().color(MUTED));
+    });
 }
 
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {

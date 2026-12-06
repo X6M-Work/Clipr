@@ -16,6 +16,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Exe = (Resolve-Path $Exe).Path
+# --quit ci-dessous ferme l'instance unique de Clipr, quelle qu'elle soit :
+# refuser de tourner si un autre clipr.exe (build installé de l'utilisateur)
+# est lancé, pour ne pas l'arrêter.
+$other = @(Get-CimInstance Win32_Process -Filter "Name='clipr.exe'" |
+    Where-Object { $_.ExecutablePath -and $_.ExecutablePath -ne $Exe })
+if ($other) {
+    "Un autre Clipr tourne ($($other[0].ExecutablePath)) : quittez-le d'abord, ce script l'arrêterait."
+    exit 1
+}
 # Clips de test hors de la galerie de l'utilisateur (hérité par Clipr).
 $env:CLIPR_OUTPUT_DIR = Join-Path $env:TEMP "Clipr-tests"
 & $Exe --quit | Out-Null
@@ -32,10 +41,14 @@ Write-Host "Préchauffage $Warmup s (remplissage du buffer)..."
 Start-Sleep $Warmup
 
 $p.Refresh(); $c0 = $p.TotalProcessorTime; $t0 = Get-Date
-$ws = @()
+$ws = @(); $commit = @()
 for ($i = 0; $i -lt [math]::Max(1, [int]($Seconds / 5)); $i++) {
     Start-Sleep 5
-    $ws += [math]::Round((Get-Counter "\Process(clipr)\Working Set - Private").CounterSamples[0].CookedValue / 1MB, 1)
+    # Lecture par PID : le compteur « Process(clipr) » est ambigu quand la
+    # fenêtre (--ui) tourne aussi, et son nom dépend de la langue de Windows.
+    $perf = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess=$($p.Id)"
+    $ws += [math]::Round([double]$perf.WorkingSetPrivate / 1MB, 1)
+    $commit += [math]::Round([double]$perf.PrivateBytes / 1MB, 1)
 }
 $p.Refresh(); $c1 = $p.TotalProcessorTime; $t1 = Get-Date
 $cores = [Environment]::ProcessorCount
@@ -53,6 +66,7 @@ if ($ff) { Stop-Process $ff -ErrorAction SilentlyContinue }
 
 "CPU moyen      : {0:N2} % de la machine ({1} cœurs logiques)  [budget < 3 %]" -f $cpu, $cores
 "Mémoire (WS privé) : {0} Mo  [budget < 150 Mo]" -f ($ws -join " / ")
+"Mémoire engagée    : {0} Mo" -f ($commit -join " / ")
 Get-Content "$env:APPDATA\Clipr\clipr.log" -Tail 40 -Encoding utf8 |
     Select-String "temps de muxage|clip enregistré|arrêt du pipeline vidéo" |
     ForEach-Object { "  " + $_.Line.Substring([Math]::Min(28, $_.Line.Length)) }

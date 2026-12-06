@@ -54,7 +54,6 @@ pub fn export_gif(
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<GifStats> {
     let fps = fps.clamp(5, 30);
-    let delay_cs = ((100.0 / fps as f64).round() as u16).max(2);
     let step_ticks = (TICKS / fps as f64).round() as i64;
 
     // SAFETY: appels COM/MF séquentiels sur thread MTA ; buffers verrouillés/déverrouillés par paire.
@@ -102,15 +101,34 @@ pub fn export_gif(
             let mut rgb = vec![0u8; gw as usize * gh as usize * 3];
             let mut written_frames = 0usize;
             let mut done_s = 0.0f64;
+            // Fin (en centièmes de s depuis le début du GIF) de la dernière image
+            // écrite : chaque délai va jusqu'à l'image suivante, ce qui garde la
+            // durée exacte même si la source est à cadence variable (écran figé).
+            let mut written_cs = 0i64;
 
             for &(seg_a, seg_b) in &segs {
                 let start_t = (seg_a * TICKS) as i64;
                 let end_t = (seg_b * TICKS) as i64;
+                let seg0 = (done_s * TICKS) as i64 - start_t;
                 let mut pv = PROPVARIANT::default();
                 (*pv.Anonymous.Anonymous).vt = VT_I8;
                 (*pv.Anonymous.Anonymous).Anonymous.hVal = start_t;
                 let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &pv);
 
+                // Image retenue en attente de la suivante (qui fixe son délai).
+                let mut pending: Option<IMFSample> = None;
+                let mut emit = |s: &IMFSample, until: i64, rgb: &mut Vec<u8>, w: &mut _| -> Result<()> {
+                    let end_cs = ((seg0 + until) as f64 / 100_000.0).round() as i64;
+                    let delay = end_cs - written_cs;
+                    if delay < 2 {
+                        return Ok(()); // remplacée presque aussitôt (avant le début du segment)
+                    }
+                    sample_to_rgb(s, fw, fh, top_down, gw as u32, gh as u32, rgb)?;
+                    write_gif_frame(w, gw, gh, rgb, delay.min(u16::MAX as i64) as u16)?;
+                    written_cs = end_cs;
+                    written_frames += 1;
+                    Ok(())
+                };
                 let mut next_ts = start_t;
                 loop {
                     let mut flags = 0u32;
@@ -125,19 +143,26 @@ pub fn export_gif(
                         break;
                     }
                     if ts < next_ts {
+                        // Avant le début : la plus récente est celle affichée à `start_t`.
+                        if ts <= start_t {
+                            pending = Some(s);
+                        }
                         continue;
                     }
                     // Avance la grille cible (sans jamais sauter en arrière).
                     next_ts = (next_ts + step_ticks).max(ts + step_ticks / 2);
-
-                    sample_to_rgb(&s, fw, fh, top_down, gw as u32, gh as u32, &mut rgb)?;
-                    write_gif_frame(&mut w, gw, gh, &rgb, delay_cs)?;
-                    written_frames += 1;
+                    if let Some(p) = pending.take() {
+                        emit(&p, ts.max(start_t), &mut rgb, &mut w)?;
+                    }
+                    pending = Some(s);
 
                     let frac = ((done_s + (ts - start_t).max(0) as f64 / TICKS) / total_s).clamp(0.0, 0.99);
                     if !progress(frac as f32) {
                         bail!("export GIF annulé");
                     }
+                }
+                if let Some(p) = pending.take() {
+                    emit(&p, end_t, &mut rgb, &mut w)?;
                 }
                 done_s += seg_b - seg_a;
             }
@@ -241,7 +266,7 @@ fn downscale_bgrx_to_rgb<'a>(
 // ---------------------------------------------------------------------------
 // Encodeur GIF89a pur Rust (palette median-cut 256 couleurs + Bayer 4×4 + LZW)
 
-fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16) -> std::io::Result<()> {
+pub(crate) fn write_gif_header<W: Write>(w: &mut W, width: u16, height: u16) -> std::io::Result<()> {
     w.write_all(b"GIF89a")?;
     w.write_all(&width.to_le_bytes())?;
     w.write_all(&height.to_le_bytes())?;
@@ -262,33 +287,35 @@ const BAYER4: [[i16; 4]; 4] = [
     [8, 0, 6, -2],
 ];
 
-fn write_gif_frame<W: Write>(w: &mut W, width: u16, height: u16, rgb: &[u8], delay_cs: u16) -> std::io::Result<()> {
-    let palette = median_cut_palette(rgb);
-    // Table de correspondance rapide 5-5-5 bits (32 Ko) → indice le plus proche dans `palette`.
-    let mut lut = vec![0u8; 32 * 32 * 32];
-    for r5 in 0..32usize {
-        let r = ((r5 << 3) | (r5 >> 2)) as i32;
-        for g5 in 0..32usize {
-            let g = ((g5 << 3) | (g5 >> 2)) as i32;
-            for b5 in 0..32usize {
-                let b = ((b5 << 3) | (b5 >> 2)) as i32;
-                let mut best_i = 0u8;
-                let mut best_d = i32::MAX;
-                for (i, &[pr, pg, pb]) in palette.iter().enumerate() {
-                    let dr = r - pr as i32;
-                    let dg = g - pg as i32;
-                    let db = b - pb as i32;
-                    let d = dr * dr * 2 + dg * dg * 4 + db * db;
-                    if d < best_d {
-                        best_d = d;
-                        best_i = i as u8;
-                    }
-                }
-                lut[(r5 << 10) | (g5 << 5) | b5] = best_i;
-            }
+const LUT_EMPTY: u16 = u16::MAX;
+
+/// Indice de la couleur de `palette` la plus proche de la cellule 5-5-5
+/// `(r5, g5, b5)` (distance pondérée 2-4-1).
+fn nearest(palette: &[[u8; 3]; 256], r5: usize, g5: usize, b5: usize) -> u8 {
+    let r = ((r5 << 3) | (r5 >> 2)) as i32;
+    let g = ((g5 << 3) | (g5 >> 2)) as i32;
+    let b = ((b5 << 3) | (b5 >> 2)) as i32;
+    let mut best_i = 0u8;
+    let mut best_d = i32::MAX;
+    for (i, &[pr, pg, pb]) in palette.iter().enumerate() {
+        let dr = r - pr as i32;
+        let dg = g - pg as i32;
+        let db = b - pb as i32;
+        let d = dr * dr * 2 + dg * dg * 4 + db * db;
+        if d < best_d {
+            best_d = d;
+            best_i = i as u8;
         }
     }
+    best_i
+}
 
+pub(crate) fn write_gif_frame<W: Write>(w: &mut W, width: u16, height: u16, rgb: &[u8], delay_cs: u16) -> std::io::Result<()> {
+    let palette = median_cut_palette(rgb);
+    // Table 5-5-5 bits → indice le plus proche dans `palette`, remplie à la
+    // demande : seules les couleurs réellement rencontrées sont calculées
+    // (une image en aplats n'en touche qu'une fraction des 32 768).
+    let mut lut = vec![LUT_EMPTY; 32 * 32 * 32];
     let mut indices = Vec::with_capacity(width as usize * height as usize);
     for y in 0..height as usize {
         let row_bayer = BAYER4[y & 3];
@@ -298,7 +325,11 @@ fn write_gif_frame<W: Write>(w: &mut W, width: u16, height: u16, rgb: &[u8], del
             let r = (rgb[o] as i16 + d).clamp(0, 255) as usize >> 3;
             let g = (rgb[o + 1] as i16 + d).clamp(0, 255) as usize >> 3;
             let b = (rgb[o + 2] as i16 + d).clamp(0, 255) as usize >> 3;
-            indices.push(lut[(r << 10) | (g << 5) | b]);
+            let k = (r << 10) | (g << 5) | b;
+            if lut[k] == LUT_EMPTY {
+                lut[k] = nearest(&palette, r, g, b) as u16;
+            }
+            indices.push(lut[k] as u8);
         }
     }
 

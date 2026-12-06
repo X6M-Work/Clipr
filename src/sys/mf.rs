@@ -1,7 +1,10 @@
 //! Outils Media Foundation partagés : device manager DXGI et pool de samples NV12.
 
 use anyhow::{Context, Result};
-use windows::core::{Interface, GUID};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use windows::core::{implement, Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER};
 use windows::Win32::Media::MediaFoundation::*;
 
@@ -52,6 +55,27 @@ pub fn video_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Result<IMFMediaTy
 /// d'encodage, sans synchronisation manuelle.
 pub struct Nv12Pool {
     alloc: IMFVideoSampleAllocatorEx,
+    usage: Arc<PoolUsage>,
+}
+
+/// Occupation du pool (mesure pour dimensionner `max`) : samples sortis et
+/// pas encore rendus, pic observé, et refus faute de sample libre.
+#[derive(Default)]
+pub struct PoolUsage {
+    in_use: AtomicI64,
+    pub peak: AtomicU64,
+    pub empty: AtomicU64,
+}
+
+/// Prévenu par l'allocateur chaque fois qu'un sample revient dans le pool.
+#[implement(IMFVideoSampleAllocatorNotify)]
+struct ReleaseNotify(Arc<PoolUsage>);
+
+impl IMFVideoSampleAllocatorNotify_Impl for ReleaseNotify_Impl {
+    fn NotifyRelease(&self) -> windows::core::Result<()> {
+        self.0.in_use.fetch_sub(1, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 pub struct Nv12Frame {
@@ -78,7 +102,12 @@ impl Nv12Pool {
             alloc
                 .InitializeSampleAllocatorEx(2, max, &attrs, &t)
                 .context("InitializeSampleAllocatorEx")?;
-            Ok(Self { alloc })
+            let usage = Arc::new(PoolUsage::default());
+            if let Ok(cb) = alloc.cast::<IMFVideoSampleAllocatorCallback>() {
+                let notify: IMFVideoSampleAllocatorNotify = ReleaseNotify(usage.clone()).into();
+                let _ = cb.SetCallback(&notify);
+            }
+            Ok(Self { alloc, usage })
         }
     }
 
@@ -88,9 +117,14 @@ impl Nv12Pool {
         unsafe {
             let sample = match self.alloc.AllocateSample() {
                 Ok(s) => s,
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => {
+                    self.usage.empty.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
                 Err(e) => return Err(e).context("AllocateSample"),
             };
+            let n = self.usage.in_use.fetch_add(1, Ordering::Relaxed) + 1;
+            self.usage.peak.fetch_max(n.max(0) as u64, Ordering::Relaxed);
             let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             let mut raw = std::ptr::null_mut();
             buf.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
@@ -98,6 +132,12 @@ impl Nv12Pool {
             let subresource = buf.GetSubresourceIndex()?;
             Ok(Some(Nv12Frame { sample, texture, subresource }))
         }
+    }
+}
+
+impl Nv12Pool {
+    pub fn usage(&self) -> Arc<PoolUsage> {
+        self.usage.clone()
     }
 }
 

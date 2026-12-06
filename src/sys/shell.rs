@@ -136,6 +136,20 @@ pub fn open_default(path: &Path) {
     }
 }
 
+/// Boîte « Ouvrir avec » de Windows pour ce fichier (choix d'une autre
+/// application) ; ne bloque pas l'interface.
+pub fn open_with_dialog(path: &Path) {
+    let p: Vec<u16> = wide(path.as_os_str()).into_iter().chain(Some(0)).collect();
+    // Boîte modale : sur son propre thread pour ne pas figer l'interface.
+    let _ = std::thread::Builder::new().name("clipr-openwith".into()).spawn(move || {
+        use windows::Win32::UI::Shell::{SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO};
+        let Ok(_com) = super::com::ComGuard::init_sta() else { return };
+        let info = OPENASINFO { pcszFile: PCWSTR(p.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+        // SAFETY: chaîne terminée par NUL, vivante pendant l'appel.
+        let _ = unsafe { SHOpenWithDialog(None, &info) };
+    });
+}
+
 /// Ouvre une URL http(s) dans le navigateur par défaut.
 pub fn open_url(url: &str) {
     if !url.starts_with("https://") && !url.starts_with("http://") {
@@ -201,6 +215,14 @@ pub fn repair_integrations() {
             }
         }
     }
+    if let Some(old) = open_with_command().as_deref().and_then(command_exe) {
+        if !old.exists() {
+            match set_open_with(true) {
+                Ok(()) => tracing::info!("« Ouvrir avec » repointé"),
+                Err(e) => tracing::warn!("« Ouvrir avec » : {e:#}"),
+            }
+        }
+    }
     if let Ok(link) = start_menu_link() {
         if link.exists() && link_target(&link).is_some_and(|t| !t.exists()) {
             match set_start_menu(true) {
@@ -248,6 +270,104 @@ pub fn set_autostart(on: bool) -> Result<()> {
                 r.ok().context("suppression de la clé Run")?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Types proposés dans « Ouvrir avec » (clips et captures).
+const OPEN_WITH_TYPES: [&str; 5] = [".mp4", ".png", ".jpg", ".jpeg", ".gif"];
+
+fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Clé `Applications\<exe>` : déclare Clipr pour « Ouvrir avec » (HKCU, sans droits admin).
+fn open_with_app_key() -> Result<String> {
+    let exe = std::env::current_exe().context("chemin de l'exécutable")?;
+    let name = exe.file_name().context("nom de l'exécutable")?.to_string_lossy().into_owned();
+    Ok(format!(r"Software\Classes\Applications\{name}"))
+}
+
+fn reg_set(key: &str, value: Option<&str>, data: &str) -> Result<()> {
+    let (k, d) = (wz(key), wz(data));
+    let v = value.map(wz);
+    // SAFETY: chaînes terminées par 0 vivant pendant l'appel.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(k.as_ptr()),
+            v.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            REG_SZ.0,
+            Some(d.as_ptr() as *const _),
+            (d.len() * 2) as u32,
+        )
+        .ok()
+        .with_context(|| format!("écriture de {key}"))
+    }
+}
+
+fn reg_get(key: &str, value: Option<&str>) -> Option<String> {
+    let k = wz(key);
+    let v = value.map(wz);
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: tampon et taille cohérents ; chaînes terminées par 0.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(k.as_ptr()),
+            v.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut len),
+        )
+    };
+    r.is_ok().then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1).min(buf.len())]))
+}
+
+fn reg_delete_tree(key: &str) -> Result<()> {
+    use windows::Win32::System::Registry::RegDeleteTreeW;
+    let k = wz(key);
+    // SAFETY: chaîne terminée par 0 vivant pendant l'appel.
+    let r = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr())) };
+    if r.is_err() && r != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+        r.ok().with_context(|| format!("suppression de {key}"))?;
+    }
+    Ok(())
+}
+
+/// Commande enregistrée pour « Ouvrir avec », si Clipr y figure.
+fn open_with_command() -> Option<String> {
+    reg_get(&format!(r"{}\shell\open\command", open_with_app_key().ok()?), None)
+}
+
+pub fn open_with_enabled() -> bool {
+    open_with_command().is_some()
+}
+
+/// Ajoute ou retire Clipr du menu « Ouvrir avec » des vidéos MP4 et des images.
+pub fn set_open_with(on: bool) -> Result<()> {
+    let app = open_with_app_key()?;
+    let exe_name = app.rsplit('\\').next().unwrap_or("clipr.exe").to_string();
+    if on {
+        let exe = std::env::current_exe().context("chemin de l'exécutable")?;
+        reg_set(&format!(r"{app}\shell\open\command"), None, &format!("\"{}\" \"%1\"", exe.display()))?;
+        reg_set(&app, Some("FriendlyAppName"), "Clipr")?;
+        for ext in OPEN_WITH_TYPES {
+            reg_set(&format!(r"{app}\SupportedTypes"), Some(ext), "")?;
+            reg_set(&format!(r"Software\Classes\{ext}\OpenWithList\{exe_name}"), None, "")?;
+        }
+    } else {
+        reg_delete_tree(&app)?;
+        for ext in OPEN_WITH_TYPES {
+            reg_delete_tree(&format!(r"Software\Classes\{ext}\OpenWithList\{exe_name}"))?;
+        }
+    }
+    // SAFETY: notification sans paramètre.
+    unsafe {
+        use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }
     Ok(())
 }
@@ -337,13 +457,12 @@ pub fn open_latest_clip(dir: &Path) {
         focus_ui();
         return;
     }
-    let latest = std::fs::read_dir(dir).ok().and_then(|rd| {
-        rd.flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .max_by_key(|(t, _)| *t)
-            .map(|(_, p)| p)
-    });
+    let latest = crate::paths::media_files(dir)
+        .into_iter()
+        .filter(|(p, _)| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
+        .filter_map(|(p, m)| Some((m.modified().ok()?, p)))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p);
     match (std::env::current_exe(), latest) {
         (Ok(exe), Some(clip)) => {
             if let Err(e) = std::process::Command::new(exe).arg("--ui").arg(clip).spawn() {
@@ -517,6 +636,11 @@ mod shortcut_tests {
         assert_eq!(super::link_target(&link).as_deref(), Some(exe.as_path()));
         assert_eq!(
             super::command_exe(r#""C:\A B\clipr.exe" --background"#).as_deref(),
+            Some(std::path::Path::new(r"C:\A B\clipr.exe"))
+        );
+        // Commande « Ouvrir avec » : même exécutable.
+        assert_eq!(
+            super::command_exe(r#""C:\A B\clipr.exe" "%1""#).as_deref(),
             Some(std::path::Path::new(r"C:\A B\clipr.exe"))
         );
         let bytes = std::fs::read(&link).unwrap();

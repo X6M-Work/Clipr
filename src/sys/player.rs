@@ -36,16 +36,20 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
     }
 }
 
-/// Cible de rendu + deux textures de relecture : on copie l'image N dans
-/// l'une pendant qu'on lit l'image N-1 dans l'autre, sans jamais attendre le
-/// GPU (`Map` avec DO_NOT_WAIT). Coût : une image de latence d'affichage.
+/// Cible de rendu + une texture de relecture : l'image copiée à un appel est
+/// relue à un appel suivant, dès que le GPU a fini (`Map` avec DO_NOT_WAIT),
+/// et la copie suivante n'est lancée qu'une fois la précédente relue — une
+/// seule copie est donc en vol. Coût : une image de latence d'affichage.
 struct Target {
     w: u32,
     h: u32,
     rt: ID3D11Texture2D,
-    staging: [ID3D11Texture2D; 2],
-    next: usize,
-    pending: Option<usize>,
+    staging: ID3D11Texture2D,
+    /// Une copie lancée dans `staging`, pas encore relue.
+    pending: bool,
+    /// Cible neuve (taille changée, ex. passage en pause) : l'image courante
+    /// est recopiée même si le moteur n'en signale pas de nouvelle.
+    refresh: bool,
 }
 
 pub struct Player {
@@ -107,6 +111,18 @@ impl Player {
     pub fn is_paused(&self) -> bool {
         // SAFETY: idem.
         unsafe { self.engine.IsPaused().as_bool() || self.engine.IsEnded().as_bool() }
+    }
+
+    /// Boucle native du moteur (clip entier) : il repart du début sans
+    /// passer par « fini », sans seek côté interface.
+    pub fn set_loop(&self, on: bool) {
+        // SAFETY: méthode COM sans pointeur.
+        let _ = unsafe { self.engine.SetLoop(on) };
+    }
+
+    pub fn is_ended(&self) -> bool {
+        // SAFETY: méthode COM sans pointeur.
+        unsafe { self.engine.IsEnded().as_bool() }
     }
 
     pub fn toggle(&self) {
@@ -175,9 +191,9 @@ impl Player {
             let ctx = &self.d3d.context;
             // 1. Lit l'image copiée lors d'un appel précédent, si le GPU a fini.
             let mut out = None;
-            if let Some(i) = t.pending {
+            if t.pending {
                 let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-                match ctx.Map(&t.staging[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map)) {
+                match ctx.Map(&t.staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut map)) {
                     Ok(()) => {
                         let mut rgba: Vec<u32> = Vec::with_capacity((w * h) as usize);
                         for y in 0..h as usize {
@@ -187,8 +203,8 @@ impl Player {
                             );
                             rgba.extend_from_slice(row);
                         }
-                        ctx.Unmap(&t.staging[i], 0);
-                        t.pending = None;
+                        ctx.Unmap(&t.staging, 0);
+                        t.pending = false;
                         out = Some(VideoFrame { width: w, height: h, rgba });
                     }
                     Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => {}
@@ -196,17 +212,19 @@ impl Player {
                 }
             }
             // 2. Lance la copie de la nouvelle image (lue au prochain appel).
-            if t.pending.is_none() {
-                if let Ok(pts) = self.engine.OnVideoStreamTick() {
-                    if pts != self.last_pts {
+            if !t.pending {
+                let tick = self.engine.OnVideoStreamTick().ok();
+                let pts = tick.unwrap_or(self.last_pts);
+                if t.refresh || tick.is_some_and(|p| p != self.last_pts) {
+                    {
                         let dst = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
                         let black = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
                         if self.engine.TransferVideoFrame(&t.rt, None, &dst, Some(&black)).is_ok() {
                             self.last_pts = pts;
-                            ctx.CopyResource(&t.staging[t.next], &t.rt);
+                            t.refresh = false;
+                            ctx.CopyResource(&t.staging, &t.rt);
                             ctx.Flush();
-                            t.pending = Some(t.next);
-                            t.next ^= 1;
+                            t.pending = true;
                         }
                     }
                 }
@@ -228,23 +246,22 @@ impl Player {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let (mut rt, mut s0, mut s1) = (None, None, None);
+        let (mut rt, mut staging) = (None, None);
         // SAFETY: descriptions locales valides, pointeurs de sortie valides.
         unsafe {
             self.d3d.device.CreateTexture2D(&desc, None, Some(&mut rt))?;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            self.d3d.device.CreateTexture2D(&desc, None, Some(&mut s0))?;
-            self.d3d.device.CreateTexture2D(&desc, None, Some(&mut s1))?;
+            self.d3d.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
         }
         Ok(Target {
             w,
             h,
             rt: rt.context("texture nulle")?,
-            staging: [s0.context("texture nulle")?, s1.context("texture nulle")?],
-            next: 0,
-            pending: None,
+            staging: staging.context("texture nulle")?,
+            pending: false,
+            refresh: true,
         })
     }
 }
@@ -319,7 +336,7 @@ pub fn save_frame_png(src: &std::path::Path, pos_s: f64, dst: &std::path::Path) 
                     let row = std::slice::from_raw_parts(p0.offset(y as isize * pitch as isize), stride);
                     let out = &mut bgra[y * stride..(y + 1) * stride];
                     out.copy_from_slice(row);
-                    for px in out.chunks_exact_mut(4) {
+                    for px in out.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                 }
@@ -334,7 +351,7 @@ pub fn save_frame_png(src: &std::path::Path, pos_s: f64, dst: &std::path::Path) 
                     let row = std::slice::from_raw_parts(p.add(line * stride), stride);
                     let out = &mut bgra[y * stride..(y + 1) * stride];
                     out.copy_from_slice(row);
-                    for px in out.chunks_exact_mut(4) {
+                    for px in out.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                 }
@@ -343,5 +360,230 @@ pub fn save_frame_png(src: &std::path::Path, pos_s: f64, dst: &std::path::Path) 
         }
         super::screenshot::encode_png(&bgra, fw, fh, dst)?;
         Ok((fw, fh))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `cargo test --release plays_frames_headless -- --ignored` : demande
+    /// ffmpeg (clip de test généré) et un GPU.
+    #[test]
+    #[ignore]
+    fn plays_frames_headless() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let _mf = crate::sys::com::MfGuard::start().unwrap();
+        let path = std::env::temp_dir().join(format!("clipr-player-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=3"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg requis");
+        let mut p = super::Player::open(&path).unwrap();
+        let (mut frames, mut last) = (0, None);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(4) && frames < 30 {
+            if let Some(f) = p.frame(160, 120).unwrap() {
+                frames += 1;
+                last = Some(f);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // En pause, une nouvelle taille de relecture donne quand même l'image courante.
+        p.pause();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let t1 = std::time::Instant::now();
+        let mut paused = None;
+        while paused.is_none() && t1.elapsed() < std::time::Duration::from_secs(2) {
+            paused = p.frame(320, 240).unwrap().filter(|f| f.width == 320);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(paused.is_some(), "image relue en pause après changement de taille");
+        drop(p);
+        let _ = std::fs::remove_file(&path);
+        let f = last.expect("aucune image");
+        assert!(frames >= 30, "{frames} images en 4 s");
+        assert_eq!((f.width, f.height, f.rgba.len()), (160, 120, 160 * 120));
+        assert!(f.rgba.iter().any(|&px| px != f.rgba[0]), "image uniforme");
+    }
+
+    /// `cargo test --release pause_before_load -- --ignored` : la reprise d'un
+    /// long clip met en pause dès l'ouverture, puis saute et relance une fois
+    /// la durée connue (demande ffmpeg ; vidéo sans son).
+    #[test]
+    #[ignore]
+    fn pause_before_load_then_seek() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let _mf = crate::sys::com::MfGuard::start().unwrap();
+        let dir = crate::paths::test_output_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("clipr-resume-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=10"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg requis");
+        let p = super::Player::open(&path).unwrap();
+        p.pause();
+        let t0 = std::time::Instant::now();
+        while p.duration() <= 0.0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let (dur, idle, paused) = (p.duration(), p.position(), p.is_paused());
+        p.seek(6.0);
+        p.play();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let after = p.position();
+        drop(p);
+        let _ = std::fs::remove_file(&path);
+        assert!(dur > 9.0, "durée {dur}");
+        assert!(paused && idle < 0.1, "resté en pause au début : {idle} s");
+        assert!((6.0..8.0).contains(&after), "reprise à {after} s");
+    }
+
+    /// `cargo test --release loops_after_end -- --ignored` : la boucle du
+    /// lecteur repère la fin puis relance depuis le début (demande ffmpeg).
+    #[test]
+    #[ignore]
+    fn loops_after_end() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let _mf = crate::sys::com::MfGuard::start().unwrap();
+        let dir = crate::paths::test_output_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("clipr-loop-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg requis");
+        let mut p = super::Player::open(&path).unwrap();
+        let t0 = std::time::Instant::now();
+        while !p.is_ended() && t0.elapsed() < std::time::Duration::from_secs(5) {
+            let _ = p.frame(160, 120);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let ended = p.is_ended();
+        p.seek(0.0);
+        p.play();
+        // Combien de temps le moteur signale encore « fini » après le seek
+        // (l'interface ne doit pas relancer la boucle pendant ce temps).
+        let t1 = std::time::Instant::now();
+        let mut stale = 0;
+        while t1.elapsed() < std::time::Duration::from_millis(300) {
+            stale += p.is_ended() as u32;
+            let _ = p.frame(160, 120);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("encore « fini » sur {stale} lectures après le seek");
+        let (again, pos) = (!p.is_paused() && !p.is_ended(), p.position());
+        drop(p);
+        let _ = std::fs::remove_file(&path);
+        assert!(ended, "fin du clip détectée");
+        assert!(again && pos > 0.0 && pos < 0.9, "relancé depuis le début : {pos} s");
+    }
+
+    /// `cargo test --release native_loop -- --ignored --nocapture` : avec
+    /// `set_loop`, la lecture repart au début sans jamais être « finie ».
+    #[test]
+    #[ignore]
+    fn native_loop_wraps_without_ending() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let _mf = crate::sys::com::MfGuard::start().unwrap();
+        let dir = crate::paths::test_output_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("clipr-nloop-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=1"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg requis");
+        let mut p = super::Player::open(&path).unwrap();
+        p.set_loop(true);
+        let (t0, mut last, mut wraps, mut ended, mut frames) = (std::time::Instant::now(), 0.0, 0, false, 0);
+        while t0.elapsed() < std::time::Duration::from_millis(2600) {
+            frames += p.frame(160, 120).ok().flatten().is_some() as u32;
+            let pos = p.position();
+            wraps += (pos + 0.5 < last) as u32;
+            ended |= p.is_ended();
+            last = pos;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(p);
+        let _ = std::fs::remove_file(&path);
+        println!("{wraps} retours au début, {frames} images en 2,6 s");
+        assert!(!ended && wraps >= 1, "boucle native : {wraps} retours, fini = {ended}");
+    }
+
+    /// `cargo test --release mark_while_open -- --ignored` : marquer le clip
+    /// (favori, reprise) pendant la lecture garde sa date (demande ffmpeg).
+    #[test]
+    #[ignore]
+    fn mark_while_open_keeps_date() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let _mf = crate::sys::com::MfGuard::start().unwrap();
+        let dir = crate::paths::test_output_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("clipr-mark-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=2"])
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg requis");
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut p = super::Player::open(&path).unwrap();
+        let t0 = std::time::Instant::now();
+        while p.duration() <= 0.0 && t0.elapsed() < std::time::Duration::from_secs(5) {
+            let _ = p.frame(160, 120);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let r = crate::favorites::set_favorite(&path, true);
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        drop(p);
+        let _ = crate::favorites::set_favorite(&path, false);
+        let _ = std::fs::remove_file(&path);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(after, before, "date du clip changée");
+    }
+
+    /// `cargo test --release readback_cost -- --ignored --nocapture` : coût CPU
+    /// de la relecture d'une vidéo 1080p60 à 1080p puis 720p (demande ffmpeg).
+    #[test]
+    #[ignore]
+    fn readback_cost() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let _mf = crate::sys::com::MfGuard::start().unwrap();
+        let path = std::env::temp_dir().join(format!("clipr-rb-{}.mp4", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=4"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg requis");
+        for (w, h) in [(1920u32, 1080u32), (1280, 720)] {
+            let mut p = super::Player::open(&path).unwrap();
+            let (c0, t0) = (crate::sys::thread_cpu_ms(), std::time::Instant::now());
+            let mut frames = 0;
+            while t0.elapsed() < std::time::Duration::from_secs(3) {
+                if p.frame(w, h).unwrap().is_some() {
+                    frames += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            let cpu = crate::sys::thread_cpu_ms() - c0;
+            println!("{w}x{h} : {frames} images, {cpu} ms CPU (thread UI) en 3 s");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

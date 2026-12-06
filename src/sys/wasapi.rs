@@ -5,11 +5,12 @@
 //! `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` : Windows insère le convertisseur
 //! de fréquence et le matriçage de canaux, ce qui évite d'écrire un
 //! rééchantillonneur et unifie le format du son système et du micro.
-//! Lecture par interrogation (toutes les 10 ms) plutôt que par événement :
+//! Lecture par interrogation (toutes les 20 ms) plutôt que par événement :
 //! en loopback, l'événement n'est pas signalé quand aucun son ne joue.
 
 use std::mem::{size_of, ManuallyDrop};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -46,6 +47,81 @@ pub fn default_device_id(capture: bool, communications: bool) -> Option<String> 
         let role = if communications { eCommunications } else { eConsole };
         let dev = enumerator.GetDefaultAudioEndpoint(flow, role).ok()?;
         device_id(&dev)
+    }
+}
+
+/// Suit les changements de périphériques par défaut via `IMMNotificationClient`
+/// au lieu de les redemander à Windows chaque seconde.
+pub struct DeviceWatcher {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    changed: Arc<AtomicBool>,
+}
+
+impl DeviceWatcher {
+    pub fn new() -> Result<Self> {
+        let changed = Arc::new(AtomicBool::new(true));
+        let client: IMMNotificationClient = DeviceNotify { changed: changed.clone() }.into();
+        // SAFETY: appels COM sur thread MTA ; le callback est désinscrit dans Drop.
+        let enumerator: IMMDeviceEnumerator = unsafe {
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            e.RegisterEndpointNotificationCallback(&client).context("RegisterEndpointNotificationCallback")?;
+            e
+        };
+        Ok(Self { enumerator, client, changed })
+    }
+
+    /// Vrai (une fois) si un périphérique par défaut ou l'état d'un
+    /// périphérique a changé depuis le dernier appel ; vrai au premier appel.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn default_id(&self, capture: bool, communications: bool) -> Option<String> {
+        let flow = if capture { eCapture } else { eRender };
+        let role = if communications { eCommunications } else { eConsole };
+        // SAFETY: appel COM lecture seule ; PWSTR libérée dans `device_id`.
+        unsafe { device_id(&self.enumerator.GetDefaultAudioEndpoint(flow, role).ok()?) }
+    }
+}
+
+impl Drop for DeviceWatcher {
+    fn drop(&mut self) {
+        // SAFETY: même enumerator et même client que l'inscription.
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceNotify {
+    changed: Arc<AtomicBool>,
+}
+
+impl IMMNotificationClient_Impl for DeviceNotify_Impl {
+    fn OnDeviceStateChanged(&self, _: &windows::core::PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &windows::core::PCWSTR) -> windows::core::Result<()> {
+        self.changed.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn OnPropertyValueChanged(
+        &self,
+        _: &windows::core::PCWSTR,
+        _: &windows::Win32::Foundation::PROPERTYKEY,
+    ) -> windows::core::Result<()> {
+        Ok(())
     }
 }
 
@@ -377,5 +453,18 @@ impl Drop for AudioSource {
     fn drop(&mut self) {
         // SAFETY: arrêt du flux sur un client initialisé.
         let _ = unsafe { self.client.Stop() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn device_watcher_reports_initial_change_once() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let w = super::DeviceWatcher::new().expect("watcher");
+        assert!(w.take_changed(), "premier appel : lecture initiale");
+        assert!(!w.take_changed());
+        // Même réponse que la requête directe (aucun périphérique → None des deux côtés).
+        assert_eq!(w.default_id(false, false), super::default_device_id(false, false));
     }
 }

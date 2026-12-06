@@ -33,7 +33,16 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 
 /// 3 tampons : l'un peut rester gardé (dernière image, pour les captures
 /// d'écran sur un écran immobile) sans priver WGC de ses deux tampons de travail.
-const POOL_BUFFERS: i32 = 3;
+const DEFAULT_POOL_BUFFERS: i32 = 3;
+
+/// Taille du pool WGC : 3 par défaut, `CLIPR_WGC_BUFFERS=2..4` pour comparer
+/// en jeu (une frame est toujours gardée pour les captures d'écran).
+fn pool_buffers() -> i32 {
+    static N: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CLIPR_WGC_BUFFERS").ok().and_then(|v| v.parse().ok()).map_or(DEFAULT_POOL_BUFFERS, |n: i32| n.clamp(2, 4))
+    })
+}
 
 /// Cible de capture WGC : écran entier ou fenêtre de jeu spécifique.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,14 +78,11 @@ unsafe impl Send for HeldFrame {}
 
 pub type LastFrame = Arc<Mutex<Option<HeldFrame>>>;
 
-/// Une frame capturée, valable uniquement pendant l'appel du callback.
-pub struct CapturedFrame<'a> {
-    pub texture: &'a ID3D11Texture2D,
+/// Signalement d'une nouvelle frame ; la texture elle-même est lue dans
+/// `LastFrame` (gardée jusqu'à l'arrivée de la suivante).
+pub struct CapturedFrame {
     /// Horodatage QPC (100 ns) de la composition de la frame.
     pub time_100ns: i64,
-    pub width: u32,
-    pub height: u32,
-    pub hdr: bool,
 }
 
 pub struct Capture {
@@ -94,15 +100,16 @@ impl Capture {
     where
         F: FnMut(&CapturedFrame) + Send + 'static,
     {
-        Self::start(device, &CaptureTarget::Monitor(String::new()), max_fps, None, on_frame)
+        Self::start(device, resolve(&CaptureTarget::Monitor(String::new()))?, max_fps, None, on_frame)
     }
 
-    /// Démarre la capture de `target` (écran ou fenêtre de jeu). `on_frame` est
+    /// Démarre la capture de `target` (écran ou fenêtre de jeu, déjà résolue
+    /// par [`resolve`]). `on_frame` est
     /// appelé pour chaque nouvelle frame, sur un thread du pool système (jamais
     /// en parallèle avec lui-même : WGC sérialise les événements d'un frame pool).
     pub fn start<F>(
         device: &IDirect3DDevice,
-        target: &CaptureTarget,
+        target: Resolved,
         max_fps: u32,
         keep_last: Option<LastFrame>,
         on_frame: F,
@@ -110,15 +117,15 @@ impl Capture {
     where
         F: FnMut(&CapturedFrame) + Send + 'static,
     {
-        let (item, want_hdr) = capture_item(target)?;
+        let Resolved { item, hdr: want_hdr, target } = target;
         let size = item.Size()?;
-        tracing::info!(w = size.Width, h = size.Height, ?target, hdr = want_hdr, "capture démarrée");
+        tracing::info!(w = size.Width, h = size.Height, ?target, hdr = want_hdr, buffers = pool_buffers(), "capture démarrée");
 
         let (pool, pixel_format, hdr) = if want_hdr {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 device,
                 DirectXPixelFormat::R16G16B16A16Float,
-                POOL_BUFFERS,
+                pool_buffers(),
                 size,
             ) {
                 Ok(p) => {
@@ -130,7 +137,7 @@ impl Capture {
                     let p = Direct3D11CaptureFramePool::CreateFreeThreaded(
                         device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        POOL_BUFFERS,
+                        pool_buffers(),
                         size,
                     )
                     .context("CreateFreeThreaded")?;
@@ -141,7 +148,7 @@ impl Capture {
             let p = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                POOL_BUFFERS,
+                pool_buffers(),
                 size,
             )
             .context("CreateFreeThreaded")?;
@@ -211,7 +218,7 @@ fn handle_frame<F: FnMut(&CapturedFrame)>(
     if content.Width != last_size.Width || content.Height != last_size.Height {
         tracing::info!(w = content.Width, h = content.Height, "taille de capture modifiée");
         *last_size = content;
-        pool.Recreate(device, pixel_format, POOL_BUFFERS, content)?;
+        pool.Recreate(device, pixel_format, pool_buffers(), content)?;
         return Ok(());
     }
     let time = frame.SystemRelativeTime()?.duration;
@@ -220,15 +227,11 @@ fn handle_frame<F: FnMut(&CapturedFrame)>(
     // SAFETY: la surface WGC est une texture D3D11 du device partagé ; on obtient
     // une référence COM comptée, valide au moins jusqu'à la fermeture de `frame`.
     let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-    cb(&CapturedFrame {
-        texture: &texture,
-        time_100ns: time,
-        width: content.Width as u32,
-        height: content.Height as u32,
-        hdr,
-    });
+    let captured = CapturedFrame { time_100ns: time };
     match keep_last {
         Some(slot) => {
+            // Publiée AVANT le callback : quand celui-ci signale une nouvelle
+            // image, `keep_last` la contient déjà.
             if let Ok(mut s) = slot.lock() {
                 *s = Some(HeldFrame {
                     frame,
@@ -238,17 +241,36 @@ fn handle_frame<F: FnMut(&CapturedFrame)>(
                     hdr,
                 });
             }
+            cb(&captured);
         }
-        None => frame.Close()?,
+        None => {
+            cb(&captured);
+            frame.Close()?;
+        }
     }
     Ok(())
 }
 
-/// Taille (pixels physiques) et état HDR de la cible de capture.
-pub fn target_info(target: &CaptureTarget) -> Result<((u32, u32), bool)> {
+/// Cible de capture résolue une seule fois (élément WGC + état HDR de son
+/// écran) : sa taille sert à dimensionner le pipeline, puis elle est passée à
+/// [`Capture::start`] sans réénumérer les écrans ni réinterroger le HDR.
+pub struct Resolved {
+    item: GraphicsCaptureItem,
+    pub hdr: bool,
+    target: CaptureTarget,
+}
+
+impl Resolved {
+    /// Taille actuelle (pixels physiques).
+    pub fn size(&self) -> Result<(u32, u32)> {
+        let s = self.item.Size()?;
+        Ok((s.Width as u32, s.Height as u32))
+    }
+}
+
+pub fn resolve(target: &CaptureTarget) -> Result<Resolved> {
     let (item, hdr) = capture_item(target)?;
-    let s = item.Size()?;
-    Ok(((s.Width as u32, s.Height as u32), hdr))
+    Ok(Resolved { item, hdr, target: target.clone() })
 }
 
 /// Un écran branché, pour le choix dans les paramètres.

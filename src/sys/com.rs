@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 
 /// Initialise COM en MTA pour le thread courant ; désinitialise au `Drop`.
 pub struct ComGuard(());
@@ -19,6 +19,15 @@ impl ComGuard {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
             .context("CoInitializeEx(MTA)")?;
+        Ok(Self(()))
+    }
+
+    /// Appartement monothread (boîtes de dialogue du Shell).
+    pub fn init_sta() -> Result<Self> {
+        // SAFETY: comme `init_mta`.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .context("CoInitializeEx(STA)")?;
         Ok(Self(()))
     }
 }

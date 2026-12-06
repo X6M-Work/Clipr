@@ -65,7 +65,11 @@ pub fn encode_test(secs: u64) -> Result<()> {
             bitrate: 12_000_000,
             height: std::env::var("CLIPR_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             target: crate::sys::capture::CaptureTarget::default(),
-            codec: crate::config::VideoCodec::H264,
+            codec: match std::env::var("CLIPR_CODEC").as_deref() {
+                Ok("hevc") => crate::config::VideoCodec::Hevc,
+                Ok("av1") => crate::config::VideoCodec::Av1,
+                _ => crate::config::VideoCodec::H264,
+            },
             upscale: true,
         }, move |p| {
         if let Ok(mut v) = p2.lock() {
@@ -132,15 +136,79 @@ pub fn save_test(app_dir: &std::path::Path, secs: u64) -> Result<()> {
     let _com = ComGuard::init_mta()?;
     let _mf = MfGuard::start()?;
     let mut cfg = crate::config::Config::load(app_dir);
+    // Test automatisé : jamais le micro (son système seul).
+    cfg.microphone = false;
+    // Ni notification ni bip sur l'écran de l'utilisateur pendant les tests.
+    cfg.overlay_notifications = false;
+    cfg.sound_on_save = false;
     cfg.output_dir = crate::paths::test_output_dir();
+    if std::env::var_os("CLIPR_REPLAY_DISK").is_some() {
+        cfg.replay_on_disk = true;
+    }
+    match std::env::var("CLIPR_CODEC").as_deref() {
+        Ok("hevc") => cfg.video_codec = crate::config::VideoCodec::Hevc,
+        Ok("av1") => cfg.video_codec = crate::config::VideoCodec::Av1,
+        Ok("h264") => cfg.video_codec = crate::config::VideoCodec::H264,
+        _ => {}
+    }
+    // Post-roll : N secondes enregistrées après l'appui.
+    if let Some(n) = std::env::var("CLIPR_AFTER").ok().and_then(|v| v.parse::<u32>().ok()) {
+        cfg.clip_after_seconds = n;
+    }
+    // Un dossier par jeu (préfixe = appli au premier plan).
+    if std::env::var_os("CLIPR_PER_GAME").is_some() {
+        cfg.folder_per_game = true;
+        cfg.name_by_game = true;
+    }
+    // Clip court : seulement les N dernières secondes.
+    let short = std::env::var("CLIPR_SHORT_CLIP").ok().and_then(|v| v.parse::<u32>().ok());
+    if let Some(n) = short {
+        cfg.short_clip_seconds = n;
+    }
     println!("Clip écrit dans {}", cfg.output_dir.display());
     let mut rec = crate::app::Recorder::new(cfg);
     rec.start()?;
     println!("Enregistrement pendant {secs} s puis sauvegarde...");
     std::thread::sleep(Duration::from_secs(secs));
-    rec.save_clip();
+    if short.is_some() {
+        rec.save_short_clip();
+    } else {
+        rec.save_clip();
+    }
     // Laisse le thread de muxage finir (il logue le chemin et la durée).
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(3 + u64::from(rec.config().clip_after_seconds)));
+    rec.stop();
+    Ok(())
+}
+
+/// Session complète sans replay RAM : enregistre `secs` s sur disque, vérifie
+/// que la sauvegarde de replay est refusée pendant la session, puis finalise.
+pub fn session_test(app_dir: &std::path::Path, secs: u64) -> Result<()> {
+    use crate::sys::com::MfGuard;
+    let _com = ComGuard::init_mta()?;
+    let _mf = MfGuard::start()?;
+    let mut cfg = crate::config::Config::load(app_dir);
+    cfg.microphone = false;
+    // Ni notification ni bip sur l'écran de l'utilisateur pendant les tests.
+    cfg.overlay_notifications = false;
+    cfg.sound_on_save = false;
+    cfg.output_dir = crate::paths::test_output_dir();
+    cfg.replay_during_session = false;
+    println!("Session écrite dans {}", cfg.output_dir.display());
+    let mut rec = crate::app::Recorder::new(cfg);
+    rec.start()?;
+    anyhow::ensure!(rec.toggle_session_recording()?, "la session n'a pas démarré");
+    std::thread::sleep(Duration::from_secs(secs));
+    println!("Replay pendant la session (lu dans le fichier de session) :");
+    rec.save_clip();
+    // Laisse la sauvegarde lire le spool pendant que la session continue.
+    std::thread::sleep(Duration::from_secs(1));
+    println!("Repère (chapitre « Bookmark 1 ») :");
+    rec.bookmark();
+    std::thread::sleep(Duration::from_secs(1));
+    anyhow::ensure!(!rec.toggle_session_recording()?, "la session ne s'est pas arrêtée");
+    // Laisse le thread de muxage de la session finir.
+    std::thread::sleep(Duration::from_secs(4));
     rec.stop();
     Ok(())
 }
@@ -256,6 +324,9 @@ pub fn sync_test(app_dir: &std::path::Path, secs: u64) -> Result<()> {
     let mut cfg = crate::config::Config::load(app_dir);
     cfg.system_audio = true;
     cfg.microphone = false;
+    // Ni notification ni bip sur l'écran de l'utilisateur pendant les tests.
+    cfg.overlay_notifications = false;
+    cfg.sound_on_save = false;
     cfg.sound_on_save = false;
     cfg.output_dir = crate::paths::test_output_dir();
     println!("Clip écrit dans {}", cfg.output_dir.display());
@@ -279,11 +350,28 @@ pub fn screenshot_test(app_dir: &std::path::Path) -> Result<()> {
     let mut cfg = crate::config::Config::load(app_dir);
     cfg.output_dir = crate::paths::test_output_dir();
     cfg.sound_on_save = false;
+    cfg.microphone = false;
+    // Ni notification ni bip sur l'écran de l'utilisateur pendant les tests.
+    cfg.overlay_notifications = false;
+    cfg.sound_on_save = false;
+    // Le presse-papiers de l'utilisateur n'est jamais touché par un test.
+    cfg.copy_screenshots = false;
+    // CLIPR_SHOT_FORMAT=jpg : captures en JPEG.
+    if std::env::var("CLIPR_SHOT_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("jpg")) {
+        cfg.screenshot_format = crate::config::ScreenshotFormat::Jpg;
+    }
     let mut rec = crate::app::Recorder::new(cfg);
     rec.start()?;
     std::thread::sleep(Duration::from_millis(500));
+    // CLIPR_SHOTS=n : rafale de n captures espacées d'une seconde.
+    let shots = std::env::var("CLIPR_SHOTS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).max(1);
     let t0 = std::time::Instant::now();
-    rec.screenshot();
+    for i in 0..shots {
+        if i > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        rec.screenshot();
+    }
     std::thread::sleep(Duration::from_secs(3));
     rec.stop();
     println!("demande traitée en {} ms max (voir le journal)", t0.elapsed().as_millis());

@@ -15,6 +15,12 @@ const HOLD_FRAMES: i64 = RATE / 4; // 250 ms
 const ATTACK_STEP: f32 = 1.0 / (RATE as f32 * 0.005);
 const RELEASE_STEP: f32 = 1.0 / (RATE as f32 * 0.100);
 
+/// Seuil RMS (pleine échelle 1.0) exprimé en énergie moyenne d'échantillons i16.
+fn threshold_sq(rms: f32) -> f64 {
+    let t = rms as f64 * 32768.0;
+    t * t
+}
+
 pub struct NoiseGate {
     gain: f32,
     open: bool,
@@ -35,18 +41,27 @@ impl NoiseGate {
             if frames == 0 {
                 continue;
             }
-            let sum: f64 = block.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
-            let rms = (sum / block.len() as f64).sqrt() as f32;
-            if rms >= OPEN_RMS {
+            // Énergie moyenne comparée aux seuils au carré : somme entière
+            // exacte, sans division ni racine par échantillon.
+            let sum: i64 = block.iter().map(|&s| s as i64 * s as i64).sum();
+            let mean_sq = sum as f64 / block.len() as f64;
+            if mean_sq >= threshold_sq(OPEN_RMS) {
                 self.open = true;
                 self.hold = HOLD_FRAMES;
-            } else if rms < CLOSE_RMS {
+            } else if mean_sq < threshold_sq(CLOSE_RMS) {
                 self.hold -= frames as i64;
                 if self.hold <= 0 {
                     self.open = false;
                 }
             }
             let target = if self.open { 1.0 } else { 0.0 };
+            // Régime établi : porte ouverte (signal intact) ou fermée (silence).
+            if self.gain == target {
+                if target == 0.0 {
+                    block.fill(0);
+                }
+                continue;
+            }
             for frame in block.as_chunks_mut::<CHANNELS>().0 {
                 self.gain = if self.gain < target {
                     (self.gain + ATTACK_STEP).min(target)

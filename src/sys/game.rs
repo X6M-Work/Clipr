@@ -24,7 +24,9 @@ pub struct ActiveGame {
 }
 
 /// Renvoie le jeu plein écran / borderless actuellement au premier plan, s'il y en a un.
-pub fn detect_foreground_game() -> Option<ActiveGame> {
+/// `always` : exécutables reconnus même en fenêtre ; `never` : jamais reconnus
+/// (listes de l'utilisateur, `"Minecraft"` ou `"Minecraft.exe"`).
+pub fn detect_foreground_game(always: &[String], never: &[String]) -> Option<ActiveGame> {
     // SAFETY: lectures d'informations publiques sur la fenêtre au premier plan ;
     // tampons locaux de taille connue, handle de processus refermé.
     unsafe {
@@ -42,7 +44,8 @@ pub fn detect_foreground_game() -> Option<ActiveGame> {
             return None;
         }
         let mr = mi.rcMonitor;
-        if !covers_monitor((wr.left, wr.top, wr.right, wr.bottom), (mr.left, mr.top, mr.right, mr.bottom)) {
+        let covers = covers_monitor((wr.left, wr.top, wr.right, wr.bottom), (mr.left, mr.top, mr.right, mr.bottom));
+        if !covers && always.is_empty() {
             return None;
         }
 
@@ -52,17 +55,8 @@ pub fn detect_foreground_game() -> Option<ActiveGame> {
             return None;
         }
 
-        let mut exe = String::new();
-        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            let mut path = [0u16; 512];
-            let mut len = path.len() as u32;
-            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok() {
-                let full = String::from_utf16_lossy(&path[..len as usize]);
-                exe = Path::new(&full).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            }
-            let _ = CloseHandle(h);
-        }
-        if is_excluded_exe(&exe) {
+        let exe = exe_stem_cached(pid);
+        if !is_game(&exe, covers, always, never) {
             return None;
         }
 
@@ -72,6 +66,41 @@ pub fn detect_foreground_game() -> Option<ActiveGame> {
         let name = super::shell::app_label(&title, &exe).unwrap_or(exe);
         Some(ActiveGame { hwnd: hwnd.0 as isize, pid, name })
     }
+}
+
+/// Nom de l'exécutable (sans extension) du processus `pid`. Le sondage a lieu
+/// chaque seconde et le premier plan change rarement : le dernier résultat est
+/// gardé tant que le PID est le même (un PID n'est réattribué qu'après la fin
+/// du processus, et le jeu suivant aura alors une autre fenêtre).
+fn exe_stem_cached(pid: u32) -> String {
+    static LAST: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
+    if let Ok(last) = LAST.lock() {
+        if let Some((_, exe)) = last.as_ref().filter(|(p, _)| *p == pid) {
+            return exe.clone();
+        }
+    }
+    let exe = exe_stem(pid);
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some((pid, exe.clone()));
+    }
+    exe
+}
+
+fn exe_stem(pid: u32) -> String {
+    let mut exe = String::new();
+    // SAFETY: handle de processus en lecture limitée, refermé ; tampon local.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut path = [0u16; 512];
+            let mut len = path.len() as u32;
+            if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok() {
+                let full = String::from_utf16_lossy(&path[..len as usize]);
+                exe = Path::new(&full).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            }
+            let _ = CloseHandle(h);
+        }
+    }
+    exe
 }
 
 /// Vrai si le rectangle `win` couvre au moins 95 % de la largeur et de la hauteur
@@ -85,6 +114,20 @@ pub fn covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> b
     let iw = (win.2.min(mon.2) - win.0.max(mon.0)).max(0) as i64;
     let ih = (win.3.min(mon.3) - win.1.max(mon.1)).max(0) as i64;
     iw * 100 >= mw * 95 && ih * 100 >= mh * 95
+}
+
+/// Décision finale : la liste « jamais » l'emporte, puis la liste « toujours »
+/// (même en fenêtre, même pour une appli de la liste intégrée), sinon il faut
+/// couvrir l'écran sans être une appli bureautique connue.
+fn is_game(exe: &str, covers: bool, always: &[String], never: &[String]) -> bool {
+    if exe.is_empty() || exe.eq_ignore_ascii_case("clipr") {
+        return false;
+    }
+    let listed = |list: &[String]| list.iter().any(|n| n.trim().trim_end_matches(".exe").eq_ignore_ascii_case(exe));
+    if listed(never) {
+        return false;
+    }
+    listed(always) || covers && !is_excluded_exe(exe)
 }
 
 /// Applications bureautiques/système jamais traitées comme un jeu, même en plein écran.
@@ -161,61 +204,69 @@ pub fn is_excluded_exe(exe: &str) -> bool {
     )
 }
 
+/// Noms d'exécutables normalisés (`"Discord.exe"` → `"discord"`), sans doublon.
+pub fn normalize_exe_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let n = n.trim().to_ascii_lowercase();
+        let n = n.strip_suffix(".exe").unwrap_or(&n).to_string();
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// Renvoie un PID par nom d'exécutable demandé (ex. `["Discord", "Spotify"]`),
 /// pour capturer plusieurs applications en parallèle via Windows 11 Process Loopback.
+///
+/// Un seul instantané Toolhelp (noms et parents de tous les processus) au lieu
+/// d'ouvrir chaque processus pour lire son chemin. Pour une application
+/// multi-processus (Discord, navigateurs), on retient la racine de l'arbre :
+/// la capture inclut l'arbre du processus cible, donc ses enfants audio.
 pub fn find_pids_by_exe_names(names: &[String]) -> Vec<u32> {
-    if names.is_empty() {
-        return Vec::new();
-    }
-    let targets: Vec<String> = names
-        .iter()
-        .map(|s| s.trim().trim_end_matches(".exe").to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let targets = normalize_exe_names(names);
     if targets.is_empty() {
         return Vec::new();
     }
-    use windows::Win32::System::ProcessStatus::K32EnumProcesses;
-    let mut pids = vec![0u32; 2048];
-    let mut bytes_returned = 0u32;
-    // SAFETY: tampon valide ; `bytes_returned` indique le nombre d'octets écrits.
-    let ok = unsafe {
-        K32EnumProcesses(
-            pids.as_mut_ptr(),
-            (pids.len() * std::mem::size_of::<u32>()) as u32,
-            &mut bytes_returned,
-        )
-    };
-    if !ok.as_bool() {
-        return Vec::new();
-    }
-    let count = (bytes_returned as usize / std::mem::size_of::<u32>()).min(pids.len());
-    let self_pid = std::process::id();
-    let mut matched_names: Vec<String> = Vec::new();
-    let mut out: Vec<u32> = Vec::new();
+    pick_roots(&snapshot_processes(), &targets, std::process::id())
+}
 
-    for &pid in &pids[..count] {
-        if pid == 0 || pid == self_pid {
-            continue;
+/// `(pid, pid parent, nom sans .exe en minuscules)` de tous les processus.
+fn snapshot_processes() -> Vec<(u32, u32, String)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    // SAFETY: instantané refermé en fin de fonction ; `entry.dwSize` est
+    // initialisé comme l'exige l'API avant le premier appel.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+        while ok {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase());
+            if let Some(stem) = stem {
+                out.push((entry.th32ProcessID, entry.th32ParentProcessID, stem));
+            }
+            ok = Process32NextW(snap, &mut entry).is_ok();
         }
-        // SAFETY: lecture seule du chemin d'image du processus ; handle refermé aussitôt.
-        let exe = unsafe {
-            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
-            let mut path = [0u16; 512];
-            let mut len = path.len() as u32;
-            let stem = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).is_ok() {
-                let full = String::from_utf16_lossy(&path[..len as usize]);
-                Path::new(&full).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase())
-            } else {
-                None
-            };
-            let _ = CloseHandle(h);
-            stem
-        };
-        let Some(stem) = exe else { continue };
-        if targets.iter().any(|t| *t == stem) && !matched_names.contains(&stem) {
-            matched_names.push(stem);
-            out.push(pid);
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Pour chaque nom voulu, le premier processus de ce nom dont le parent ne
+/// porte pas le même nom (racine de l'application), sinon le premier trouvé.
+fn pick_roots(procs: &[(u32, u32, String)], targets: &[String], self_pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for t in targets {
+        let same: Vec<&(u32, u32, String)> = procs.iter().filter(|(pid, _, n)| n == t && *pid != 0 && *pid != self_pid).collect();
+        let root = same.iter().find(|(_, parent, _)| !same.iter().any(|(p, _, _)| p == parent)).or(same.first());
+        if let Some((pid, _, _)) = root {
+            out.push(*pid);
         }
     }
     out
@@ -276,6 +327,38 @@ pub fn list_running_apps() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalizes_exe_names() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::normalize_exe_names(&v(&[" Discord.exe", "discord", "Spotify.EXE", "", "x.exe.exe"])), v(&["discord", "spotify", "x.exe"]));
+    }
+
+    #[test]
+    fn picks_root_of_multi_process_app() {
+        let p = |pid, parent, n: &str| (pid, parent, n.to_string());
+        // Enfants listés avant la racine (10) ; 99 = Clipr lui-même.
+        let procs = vec![p(12, 10, "discord"), p(11, 10, "discord"), p(10, 4, "discord"), p(20, 4, "spotify"), p(99, 4, "obs")];
+        let t = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::pick_roots(&procs, &t(&["discord", "spotify", "absent"]), 99), vec![10, 20]);
+        assert!(super::pick_roots(&procs, &t(&["obs"]), 99).is_empty(), "jamais Clipr lui-même");
+    }
+
+    #[test]
+    fn snapshot_sees_current_process() {
+        let me = std::process::id();
+        let procs = super::snapshot_processes();
+        assert!(procs.len() > 10);
+        assert!(procs.iter().any(|(pid, parent, name)| *pid == me && *parent != 0 && !name.is_empty()));
+    }
+
+    #[test]
+    fn exe_stem_of_current_process_is_cached() {
+        let me = std::env::current_exe().unwrap();
+        let stem = me.file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(super::exe_stem_cached(std::process::id()), stem);
+        assert_eq!(super::exe_stem_cached(std::process::id()), stem);
+    }
+
     use super::*;
 
     #[test]
@@ -286,6 +369,20 @@ mod tests {
         assert!(covers_monitor((0, 0, 1920, 1040), mon)); // borderless sans barre des tâches
         assert!(!covers_monitor((100, 100, 1600, 900), mon));
         assert!(!covers_monitor((0, 0, 0, 0), mon));
+    }
+
+    #[test]
+    fn user_game_lists() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_game("FortniteClient", true, &[], &[]));
+        assert!(!is_game("FortniteClient", false, &[], &[]), "en fenêtre");
+        assert!(is_game("Minecraft", false, &v(&["minecraft.exe"]), &[]), "toujours, même en fenêtre");
+        assert!(is_game("vlc", true, &v(&[" VLC "]), &[]), "toujours l'emporte sur la liste intégrée");
+        assert!(!is_game("vlc", true, &[], &[]));
+        assert!(!is_game("PotPlayerMini64", true, &[], &v(&["PotPlayerMini64"])), "jamais");
+        assert!(!is_game("x", true, &v(&["x"]), &v(&["X.exe"])), "jamais l'emporte");
+        assert!(!is_game("clipr", true, &v(&["clipr"]), &[]));
+        assert!(!is_game("", true, &[], &[]));
     }
 
     #[test]

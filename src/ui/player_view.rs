@@ -19,6 +19,15 @@ pub enum Action {
     /// Le fichier a changé sur disque (supprimé, renommé, extrait créé).
     LibraryChanged,
     Deleted,
+    /// Ouvrir un autre clip (N / P : suivant / précédent dans la galerie).
+    Open(PathBuf),
+}
+
+/// Clip voisin de `cur` dans `siblings` (ordre de la galerie).
+fn neighbor(siblings: &[PathBuf], cur: &std::path::Path, next: bool) -> Option<PathBuf> {
+    let i = siblings.iter().position(|p| p == cur)?;
+    let j = if next { i + 1 } else { i.checked_sub(1)? };
+    siblings.get(j).cloned()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +45,8 @@ pub struct PlayerView {
     error: Option<String>,
     tex: Option<egui::TextureHandle>,
     volume: f32,
+    /// Volume rendu par « Sound » / `M` après une coupure du son.
+    unmuted: f32,
     trim: Option<(f64, f64)>,
     /// Zones coupées au milieu (multi-trim / cut middle).
     cuts: Vec<(f64, f64)>,
@@ -44,6 +55,8 @@ pub struct PlayerView {
     last_seek: f64,
     last_interaction: Instant,
     exporting: Option<Receiver<anyhow::Result<(PathBuf, f64)>>>,
+    /// Export de tous les chapitres en clips séparés.
+    chapters_exporting: Option<Receiver<anyhow::Result<Vec<PathBuf>>>>,
     rename: Option<String>,
     confirm_delete: bool,
     /// Compression en cours : résultat + avancement (f32 en bits).
@@ -66,11 +79,25 @@ pub struct PlayerView {
     watermark_opacity: f32,
     favorite: bool,
     /// Analyse timeline en arrière-plan (pellicule + forme d'onde + détection 2e piste audio).
-    timeline_rx: Option<Receiver<crate::sys::thumb::TimelineData>>,
+    timeline_rx: Option<Receiver<std::sync::Arc<crate::sys::thumb::TimelineData>>>,
+    /// Gardé pour son `Drop` (annulation), jamais lu.
+    _timeline_cancel: CancelOnDrop,
     filmstrip: Vec<egui::TextureHandle>,
     peaks: Vec<f32>,
     has_game_track: bool,
     has_mic_track: bool,
+    /// Chapitres du fichier (repères de session) : (début en s, titre).
+    chapters: Vec<(f64, String)>,
+    /// Position où reprendre (clip long rouvert), appliquée une fois la durée connue.
+    resume_at: Option<f64>,
+    /// Lecture en boucle (R) : le clip entier, ou la découpe s'il y en a une.
+    looping: bool,
+    /// Instant du dernier redémarrage de la boucle (attend que le seek soit pris en compte).
+    looped_at: Option<Instant>,
+    /// Boucle native du moteur actuellement demandée.
+    engine_loop: bool,
+    /// Aperçu des images au survol de la timeline (décodé au premier survol).
+    hover_preview: Option<super::scrub::HoverScrub>,
 }
 
 /// Avancement partagé avec le thread de travail (f32 stocké en bits).
@@ -85,6 +112,53 @@ const COMPRESS_TARGETS: [(u32, &str); 3] = [
     (1000, "Discord Nitro"),
 ];
 
+/// Annule l'analyse de timeline en cours quand le lecteur est fermé ou remplacé.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Chapitre précédent (`next` faux) ou suivant depuis `pos`. « Précédent »
+/// saute au début du chapitre courant si on y est depuis plus d'une seconde.
+fn chapter_jump(chapters: &[(f64, String)], pos: f64, next: bool) -> Option<f64> {
+    if next {
+        chapters.iter().map(|c| c.0).find(|&t| t > pos + 0.05)
+    } else {
+        chapters.iter().map(|c| c.0).rev().find(|&t| t < pos - 1.0)
+    }
+}
+
+/// Bornes du chapitre sous `pos` : de son début au chapitre suivant (ou à la fin).
+fn chapter_span(chapters: &[(f64, String)], pos: f64, duration: f64) -> Option<(f64, f64)> {
+    let i = chapters.iter().rposition(|c| c.0 <= pos + 0.05)?;
+    let end = chapters.get(i + 1).map_or(duration, |c| c.0.min(duration));
+    (end - chapters[i].0 > 0.1).then_some((chapters[i].0, end))
+}
+
+/// Image du clip au-dessus de la timeline, à l'aplomb du pointeur, avec l'instant.
+fn timeline_preview(ui: &egui::Ui, tex: &egui::TextureHandle, x: f32, top: f32, time: &str) {
+    let (w, h) = super::scrub::TIMELINE_SIZE;
+    let size = egui::vec2(w as f32 * 0.8, h as f32 * 0.8);
+    let bounds = ui.clip_rect();
+    let cx = x.clamp(bounds.left() + size.x / 2.0 + 4.0, (bounds.right() - size.x / 2.0 - 4.0).max(bounds.left() + size.x / 2.0));
+    let frame = egui::Rect::from_min_size(egui::pos2(cx - size.x / 2.0, top - size.y - 30.0), egui::vec2(size.x, size.y + 22.0));
+    let img = egui::Rect::from_min_size(frame.min, size);
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("timeline-preview")));
+    p.rect_filled(frame.expand(2.0), CornerRadius::same(7), Color32::from_rgb(8, 8, 10));
+    p.image(tex.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    p.rect_stroke(frame.expand(2.0), CornerRadius::same(7), Stroke::new(1.0, BORDER), StrokeKind::Outside);
+    p.text(
+        egui::pos2(frame.center().x, img.bottom() + 11.0),
+        egui::Align2::CENTER_CENTER,
+        time,
+        egui::FontId::monospace(12.5),
+        Color32::WHITE,
+    );
+}
+
 impl PlayerView {
     pub fn open(path: PathBuf, volume: f32) -> Self {
         let (player, error) = match Player::open(&path) {
@@ -95,12 +169,21 @@ impl PlayerView {
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         let favorite = crate::favorites::is_favorite(&path);
+        let resume_at = crate::resume::load(&path);
+        // Reprise : en pause jusqu'au saut, sans entendre le début du clip.
+        if let (Some(_), Some(p)) = (resume_at, &player) {
+            p.pause();
+        }
+        let chapters = crate::mux::demux::chapters(&path);
         let (tx, rx) = std::sync::mpsc::channel();
         let tl_path = path.clone();
+        // Annulé à la fermeture du lecteur (changement rapide de clip).
+        let timeline_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = timeline_cancel.clone();
         let _ = std::thread::Builder::new().name("clipr-timeline".into()).spawn(move || {
             let Ok(_com) = crate::sys::com::ComGuard::init_mta() else { return };
             let Ok(_mf) = crate::sys::com::MfGuard::start() else { return };
-            if let Ok(data) = crate::sys::thumb::analyze_timeline(&tl_path, 12, 120) {
+            if let Ok(data) = crate::sys::thumb::timeline_cached(&tl_path, 12, 120, &cancel) {
                 let _ = tx.send(data);
             }
         });
@@ -110,6 +193,7 @@ impl PlayerView {
             error,
             tex: None,
             volume,
+            unmuted: if volume > 0.0 { volume } else { 0.8 },
             trim: None,
             cuts: Vec::new(),
             audio_mode: crate::trim::AudioMode::All,
@@ -117,6 +201,7 @@ impl PlayerView {
             last_seek: -1.0,
             last_interaction: Instant::now(),
             exporting: None,
+            chapters_exporting: None,
             rename: None,
             confirm_delete: false,
             compressing: None,
@@ -133,11 +218,36 @@ impl PlayerView {
             watermark_opacity: 0.85,
             favorite,
             timeline_rx: Some(rx),
+            _timeline_cancel: CancelOnDrop(timeline_cancel),
             filmstrip: Vec::new(),
             peaks: Vec::new(),
             has_game_track: false,
             has_mic_track: false,
+            chapters,
+            resume_at,
+            looping: false,
+            looped_at: None,
+            engine_loop: false,
+            hover_preview: None,
         }
+    }
+
+    /// Lecteur fermé : retient la position des longs clips pour y reprendre
+    /// à la prochaine ouverture (ou l'oublie en fin de lecture).
+    /// Renvoie le clip et sa nouvelle position quand elle a été enregistrée.
+    pub fn remember_position(&self) -> Option<(&std::path::Path, Option<f64>)> {
+        // Reprise pas encore appliquée (fermé tout de suite) : rien n'a changé.
+        if self.resume_at.is_some() {
+            return None;
+        }
+        let p = self.player.as_ref()?;
+        let duration = p.duration();
+        if duration <= 0.0 {
+            return None;
+        }
+        let at = crate::resume::worth_keeping(p.position(), duration);
+        crate::resume::store(&self.path, at);
+        Some((&self.path, at))
     }
 
     /// Bascule le favori ; vrai si la marque a changé.
@@ -236,7 +346,8 @@ impl PlayerView {
         }
     }
 
-    /// Capture l'image exacte à `pos` en PNG pleine résolution et la copie.
+    /// Capture l'image exacte à `pos` en pleine résolution (PNG ou JPG, comme
+    /// les captures d'écran) et la copie.
     fn save_current_frame(&mut self, pos: f64) {
         if self.frame_saving.is_some() {
             return;
@@ -251,10 +362,13 @@ impl PlayerView {
                 let tag = format!("frame_{:02}-{:02}", (sec / 60.0) as u32, (sec % 60.0) as u32);
                 let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
                 let dir = src.parent().unwrap_or(std::path::Path::new("."));
-                let mut dst = dir.join(format!("{stem}_{tag}.png"));
+                let ext = crate::paths::app_dir()
+                    .map(|d| crate::config::Config::load(&d).screenshot_format.ext())
+                    .unwrap_or("png");
+                let mut dst = dir.join(format!("{stem}_{tag}.{ext}"));
                 let mut i = 2;
                 while dst.exists() {
-                    dst = dir.join(format!("{stem}_{tag}_{i}.png"));
+                    dst = dir.join(format!("{stem}_{tag}_{i}.{ext}"));
                     i += 1;
                 }
                 let (w, h) = crate::sys::player::save_frame_png(&src, sec, &dst)?;
@@ -343,6 +457,21 @@ impl PlayerView {
         self.volume
     }
 
+    fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.0);
+        if self.volume > 0.0 {
+            self.unmuted = self.volume;
+        }
+        if let Some(p) = &self.player {
+            p.set_volume(self.volume as f64);
+        }
+    }
+
+    /// Coupe le son, ou rend le volume d'avant la coupure.
+    fn toggle_mute(&mut self) {
+        self.set_volume(if self.volume == 0.0 { self.unmuted } else { 0.0 });
+    }
+
     fn title(&self) -> String {
         self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -358,11 +487,49 @@ impl PlayerView {
         self.last_interaction = Instant::now();
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, toasts: &mut Toasts, upload_cfg: &crate::sys::upload::UploadConfig) -> Action {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        toasts: &mut Toasts,
+        upload_cfg: &crate::sys::upload::UploadConfig,
+        siblings: &[PathBuf],
+    ) -> Action {
         let mut action = Action::None;
         let duration = self.player.as_ref().map_or(0.0, |p| p.duration());
+        // Reprise : la durée n'est connue qu'une fois le fichier ouvert.
+        if duration > 0.0 {
+            if let (Some(t), Some(p)) = (self.resume_at.take(), &self.player) {
+                if t < duration - 5.0 {
+                    p.seek(t);
+                    toasts.ok(format!("Resumed at {} — Home to restart", style::fmt_duration(t)));
+                }
+                p.play();
+            }
+        }
         let pos = self.player.as_ref().map_or(0.0, |p| p.position());
         let playing = self.player.as_ref().is_some_and(|p| !p.is_paused());
+        // Boucle du clip entier : celle du moteur, sans coupure ni seek.
+        let native_loop = self.looping && self.trim.is_none();
+        if let (true, Some(p)) = (native_loop != self.engine_loop, &self.player) {
+            p.set_loop(native_loop);
+            self.engine_loop = native_loop;
+        }
+        // Boucle de la découpe : retour au début de la sélection une fois sa fin atteinte.
+        if let (true, Some(p)) = (self.looping && duration > 0.0, &self.player) {
+            let (a, b) = self.trim.unwrap_or((0.0, duration));
+            let at_end = p.is_ended() || (playing && self.trim.is_some() && pos >= b);
+            // Réarmée quand le seek a abouti (ou au bout d'1 s s'il a échoué).
+            if let Some(t) = self.looped_at {
+                if (!at_end && pos < b - 0.05) || t.elapsed() > std::time::Duration::from_secs(1) {
+                    self.looped_at = None;
+                }
+            } else if at_end {
+                p.seek(a);
+                p.play();
+                self.last_seek = -1.0;
+                self.looped_at = Some(Instant::now());
+            }
+        }
 
         // --- Top toolbar (Medal editor style)
         ui.horizontal(|ui| {
@@ -374,7 +541,7 @@ impl PlayerView {
                 egui::Label::new(RichText::new(self.title()).size(19.0).strong().color(Color32::WHITE))
                     .sense(Sense::click()),
             );
-            if title.on_hover_text("Click to rename").clicked() {
+            if title.on_hover_text("Click to rename (F2)").clicked() {
                 self.rename = Some(self.title());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -543,17 +710,17 @@ impl PlayerView {
             if let Ok(data) = rx.try_recv() {
                 self.filmstrip = data
                     .frames
-                    .into_iter()
+                    .iter()
                     .enumerate()
                     .map(|(i, rgba)| {
                         let img = egui::ColorImage::from_rgba_unmultiplied(
                             [data.frame_w as usize, data.frame_h as usize],
-                            &rgba,
+                            rgba,
                         );
                         ui.ctx().load_texture(format!("filmstrip-{i}"), img, egui::TextureOptions::LINEAR)
                     })
                     .collect();
-                self.peaks = data.peaks;
+                self.peaks = data.peaks.clone();
                 self.has_game_track = data.has_game_track;
                 self.has_mic_track = data.has_mic_track;
                 self.timeline_rx = None;
@@ -598,10 +765,12 @@ impl PlayerView {
             let (vw, vh) = p.video_size().unwrap_or((16, 9));
             let scale = (video_rect.width() / vw as f32).min(video_rect.height() / vh as f32);
             let disp = egui::vec2(vw as f32 * scale, vh as f32 * scale);
-            // Résolution de relecture : celle de l'écran, plafonnée (1920×1080).
-            let px_w = ((disp.x * ppp) as u32).min(vw).min(1920);
-            let px_h = ((disp.y * ppp) as u32).min(vh).min(1080);
-            match p.frame(px_w, px_h) {
+            // Résolution de relecture : celle de l'écran, plafonnée.
+            let (px_w, px_h) = readback_size((disp.x * ppp) as u32, (disp.y * ppp) as u32, (vw, vh), playing);
+            // Fenêtre réduite : le son continue, mais aucune image n'est relue
+            // ni envoyée au GPU (rien n'est affiché).
+            let minimized = ui.ctx().input(|i| i.viewport().minimized).unwrap_or(false);
+            match if minimized { Ok(None) } else { p.frame(px_w, px_h) } {
                 Ok(Some(f)) => {
                     // Opaque (alpha 255) : RGBA == Color32 prémultiplié, simple
                     // réinterprétation du tampon, sans copie.
@@ -717,11 +886,12 @@ impl PlayerView {
                     let saving_frame = self.frame_saving.is_some();
                     if ui
                         .add_enabled(!saving_frame, egui::Button::new(if saving_frame { "Saving…" } else { "Save frame" }))
-                        .on_hover_text("Save current frame as a full-resolution PNG & copy to clipboard")
+                        .on_hover_text("Save current frame at full resolution (PNG or JPG, as set for screenshots) & copy to clipboard")
                         .clicked()
                     {
                         self.save_current_frame(pos);
                     }
+                    ui.toggle_value(&mut self.looping, "Loop").on_hover_text("R — repeat the clip, or the trim when one is set");
                     if self.has_game_track || self.has_mic_track {
                         ui.add_space(8.0);
                         let label = if self.has_game_track { "Game + Mic tracks" } else { "2 audio tracks" };
@@ -747,13 +917,63 @@ impl PlayerView {
                             }
                         }
                         let mute_lbl = if self.volume == 0.0 { "Muted" } else { "Sound" };
-                        if ui.button(RichText::new(mute_lbl).small().color(if self.volume == 0.0 { MUTED } else { TEXT })).clicked() {
-                            self.volume = if self.volume == 0.0 { 0.8 } else { 0.0 };
-                            if let Some(p) = &self.player {
-                                p.set_volume(self.volume as f64);
-                            }
+                        if ui
+                            .button(RichText::new(mute_lbl).small().color(if self.volume == 0.0 { MUTED } else { TEXT }))
+                            .on_hover_text("M mute · ↑ / ↓ volume")
+                            .clicked()
+                        {
+                            self.toggle_mute();
                         }
                         ui.add_space(10.0);
+                        if !self.chapters.is_empty() {
+                            let mut jump = None;
+                            let mut export_all: Option<bool> = None;
+                            let has_bookmarks = self.chapters.iter().any(|c| c.1.starts_with("Bookmark "));
+                            let exporting_all = self.chapters_exporting.is_some();
+                            ui.menu_button(format!("◆ Chapters ({})", self.chapters.len()), |ui| {
+                                let current = self.chapters.iter().rposition(|c| c.0 <= pos + 0.05);
+                                for (i, (t, name)) in self.chapters.iter().enumerate() {
+                                    let label = format!("{}   {name}", style::fmt_duration(*t));
+                                    if ui.selectable_label(current == Some(i), label).clicked() {
+                                        jump = Some(*t);
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                let lbl = if exporting_all { "Exporting chapters…" } else { "Export each chapter as a clip" };
+                                if ui
+                                    .add_enabled(!exporting_all, egui::Button::new(lbl))
+                                    .on_hover_text("Lossless, one file per chapter (from its start to the next chapter)")
+                                    .clicked()
+                                {
+                                    export_all = Some(false);
+                                    ui.close();
+                                }
+                                if has_bookmarks
+                                    && ui
+                                        .add_enabled(!exporting_all, egui::Button::new("Export bookmarks only"))
+                                        .on_hover_text("Clips saved during the session already have their own files")
+                                        .clicked()
+                                {
+                                    export_all = Some(true);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Jump to a chapter (PgUp / PgDn)");
+                            if let Some(t) = jump {
+                                self.last_seek = -1.0;
+                                self.seek(t);
+                            }
+                            if let Some(bookmarks_only) = export_all {
+                                let (src, chapters) = (self.path.clone(), self.chapters.clone());
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(crate::trim::export_chapters(&src, &chapters, duration, bookmarks_only));
+                                });
+                                self.chapters_exporting = Some(rx);
+                            }
+                        }
                         let edit_btn = egui::Button::new(RichText::new("Edit").color(if self.edit_open { Color32::WHITE } else { TEXT }))
                             .stroke(if self.edit_open { Stroke::new(1.3, ACCENT) } else { Stroke::new(1.0, BORDER) });
                         if ui
@@ -793,6 +1013,12 @@ impl PlayerView {
                         }
                         if ui.button("✂ Cut middle").on_hover_text("Insert a cut around the playhead (Key X)").clicked() {
                             self.add_middle_cut(pos, duration);
+                        }
+                        if let Some(span) = chapter_span(&self.chapters, pos, duration) {
+                            if ui.button("◆ This chapter").on_hover_text("Trim to the chapter under the playhead (Key C)").clicked() {
+                                self.trim = Some(span);
+                                self.cuts.clear();
+                            }
                         }
                         let summary = if self.cuts.is_empty() {
                             let start_eff = a.floor();
@@ -1060,7 +1286,26 @@ impl PlayerView {
                 }
             }
         }
+        if let Some(rx) = &self.chapters_exporting {
+            // Export long (session) : le résultat arrive même sans interaction.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            if let Ok(r) = rx.try_recv() {
+                self.chapters_exporting = None;
+                match r {
+                    Ok(files) => {
+                        toasts.ok(format!("{} chapter clips saved next to this video", files.len()));
+                        action = Action::LibraryChanged;
+                    }
+                    Err(e) => {
+                        toasts.err(format!("Chapter export failed: {e:#}"));
+                        action = Action::LibraryChanged;
+                    }
+                }
+            }
+        }
         if let Some(rx) = &self.exporting {
+            // Export long (session) : le résultat arrive même sans interaction.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
             if let Ok(r) = rx.try_recv() {
                 self.exporting = None;
                 match r {
@@ -1081,6 +1326,24 @@ impl PlayerView {
 
         // --- Raccourcis clavier (hors saisie de texte)
         if self.rename.is_none() && !self.confirm_delete && !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|inp| inp.key_pressed(Key::F2)) {
+                self.rename = Some(self.title());
+            }
+            let (prev_ch, next_ch, this_ch) = ui.input(|inp| {
+                (
+                    inp.key_pressed(Key::PageUp),
+                    inp.key_pressed(Key::PageDown),
+                    inp.key_pressed(Key::C) && !inp.modifiers.command,
+                )
+            });
+            if let Some(span) = this_ch.then(|| chapter_span(&self.chapters, pos, duration)).flatten() {
+                self.trim = Some(span);
+                self.cuts.clear();
+            }
+            if let Some(t) = (prev_ch || next_ch).then(|| chapter_jump(&self.chapters, pos, next_ch)).flatten() {
+                self.last_seek = -1.0;
+                self.seek(t);
+            }
             let (space, left, right, comma, period, i, o, x, esc, del, fav, copy) = ui.input(|inp| {
                 (
                     inp.key_pressed(Key::Space) || inp.key_pressed(Key::K),
@@ -1110,7 +1373,9 @@ impl PlayerView {
                 }
             }
             if left || right {
-                let t = (pos + if right { 5.0 } else { -5.0 }).clamp(0.0, duration);
+                // Maj : pas fin d'une seconde (placer I / O précisément).
+                let step = if ui.input(|inp| inp.modifiers.shift) { 1.0 } else { 5.0 };
+                let t = (pos + if right { step } else { -step }).clamp(0.0, duration);
                 self.last_seek = -1.0;
                 self.seek(t);
             }
@@ -1138,6 +1403,39 @@ impl PlayerView {
             if del {
                 self.confirm_delete = true;
             }
+            // Clip suivant / précédent, sauf découpe en cours (non exportée).
+            // Son : M coupe / rétablit, ↑ / ↓ par pas de 10 %.
+            let (mute, vol_up, vol_down, home, end) = ui.input(|inp| {
+                (
+                    inp.key_pressed(Key::M),
+                    inp.key_pressed(Key::ArrowUp),
+                    inp.key_pressed(Key::ArrowDown),
+                    inp.key_pressed(Key::Home),
+                    inp.key_pressed(Key::End),
+                )
+            });
+            if mute {
+                self.toggle_mute();
+            }
+            if ui.input(|inp| inp.key_pressed(Key::R) && !inp.modifiers.command) {
+                self.looping = !self.looping;
+            }
+            if vol_up || vol_down {
+                let step = if vol_up { 0.1 } else { -0.1 };
+                self.set_volume(((self.volume + step) * 10.0).round() / 10.0);
+            }
+            // Début / Fin : premier ou dernier instant (de la découpe, s'il y en a une).
+            if home || end {
+                let (a, b) = self.trim.unwrap_or((0.0, duration));
+                self.last_seek = -1.0;
+                self.seek(if home { a } else { (b - 0.05).max(a) });
+            }
+            let (next_clip, prev_clip) = ui.input(|inp| (inp.key_pressed(Key::N), inp.key_pressed(Key::P)));
+            if (next_clip || prev_clip) && self.trim.is_none() {
+                if let Some(p) = neighbor(siblings, &self.path, next_clip) {
+                    action = Action::Open(p);
+                }
+            }
         }
 
         // --- Fenêtres modales
@@ -1148,11 +1446,25 @@ impl PlayerView {
             action = a;
         }
 
-        // Rafraîchissement : 60 i/s en lecture ou juste après une action,
-        // sinon 4 i/s (suivi de la fin de lecture) → interface quasi gratuite au repos.
-        if playing || self.drag.is_some() || self.last_interaction.elapsed().as_millis() < 1500 {
+        // Rafraîchissement : ~120 rendus/s en lecture, à chaque rendu juste après une action ;
+        // 4 i/s quelques secondes de plus (démarrage différé du moteur) ou tant
+        // que la timeline est attendue ; ensuite rien : lecteur en pause, la
+        // fenêtre ne se redessine plus que sur événement.
+        // Fenêtre réduite : 2 passages par seconde suffisent (fin de lecture,
+        // timeline), au lieu de tourner à pleine cadence sans rien afficher.
+        let idle = self.last_interaction.elapsed().as_millis();
+        if ui.ctx().input(|i| i.viewport().minimized).unwrap_or(false) {
+            if playing || self.timeline_rx.is_some() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        } else if self.drag.is_some() || idle < 300 {
             ui.ctx().request_repaint();
-        } else {
+        } else if playing || idle < 1500 {
+            // Lecture : ~120 rendus/s au plus, assez pour une vidéo 60 i/s (relue
+            // au rendu suivant sa copie), sans redessiner toute la fenêtre à
+            // chaque rafraîchissement d'un écran 144/240 Hz.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(8));
+        } else if idle < 10_000 || self.timeline_rx.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         action
@@ -1225,6 +1537,18 @@ impl PlayerView {
             }
         }
         p.rect_stroke(track, CornerRadius::same(6), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+
+        // 4b) Chapter markers (clips saved during a session)
+        let hover_x = resp.hover_pos().map(|h| h.x);
+        for (t, name) in self.chapters.iter().filter(|c| c.0 > 0.0) {
+            let x = x_of(*t);
+            let tip = [egui::pos2(x - 5.0, rect.top()), egui::pos2(x + 5.0, rect.top()), egui::pos2(x, rect.top() + 7.0)];
+            p.add(egui::Shape::convex_polygon(tip.to_vec(), ACCENT, Stroke::NONE));
+            p.line_segment([egui::pos2(x, track.top()), egui::pos2(x, track.bottom())], Stroke::new(1.0, ACCENT));
+            if hover_x.is_some_and(|h| (h - x).abs() < 6.0) {
+                resp.clone().on_hover_text_at_pointer(format!("{name} · {} (PgUp / PgDn)", style::fmt_duration(*t)));
+            }
+        }
 
         // 5) Trim selection brackets + dimmed outside regions
         if let Some((a, b)) = self.trim {
@@ -1317,55 +1641,36 @@ impl PlayerView {
         }
         if resp.hovered() {
             if let Some(h) = resp.hover_pos() {
-                resp.on_hover_text_at_pointer(fmt_time_precise(t_of(h.x)));
+                let frac = ((h.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                let path = &self.path;
+                let preview = self.hover_preview.get_or_insert_with(|| super::scrub::HoverScrub::for_timeline(path.clone()));
+                preview.poll(ui.ctx());
+                match preview.frame(path, frac) {
+                    Some(tex) => timeline_preview(ui, tex, h.x, rect.top(), &fmt_time_precise(t_of(h.x))),
+                    None => {
+                        resp.on_hover_text_at_pointer(fmt_time_precise(t_of(h.x)));
+                    }
+                }
             }
         }
     }
 
     fn rename_modal(&mut self, ctx: &egui::Context, toasts: &mut Toasts) -> Option<Action> {
         let name = self.rename.as_mut()?;
-        let mut result = None;
-        let mut close = false;
-        egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading("Rename clip");
-            ui.add_space(6.0);
-            let edit = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-            edit.request_focus();
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add(style::primary("Rename")).clicked() || enter {
-                    result = Some(name.trim().to_string());
-                }
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    close = true;
-                }
-            });
-        });
-        if close {
-            self.rename = None;
-        }
-        let new = result?;
-        self.rename = None;
-        let invalid = new.is_empty() || new.chars().any(|c| "\\/:*?\"<>|".contains(c));
-        if invalid {
-            toasts.err("Invalid name (forbidden characters: \\ / : * ? \" < > |)");
+        let ok = super::rename_dialog(ctx, "Rename clip", name)?;
+        let new = self.rename.take().unwrap_or_default();
+        if !ok {
             return None;
         }
-        let dst = self.path.with_file_name(format!("{new}.mp4"));
-        if dst == self.path {
-            return None;
-        }
-        if dst.exists() {
-            toasts.err("A clip with that name already exists");
+        if self.path.file_stem().is_some_and(|s| s.to_string_lossy() == new.trim()) {
             return None;
         }
         let pos = self.player.as_ref().map_or(0.0, |p| p.position());
+        // Le lecteur garde le fichier ouvert : le fermer avant de renommer.
         self.player = None;
-        let r = std::fs::rename(&self.path, &dst);
-        if r.is_ok() {
-            self.path = dst;
+        let r = crate::paths::rename_media(&self.path, &new);
+        if let Ok(dst) = &r {
+            self.path = dst.clone();
         }
         *self = Self { trim: self.trim, ..Self::open(self.path.clone(), self.volume) };
         if let Some(p) = &self.player {
@@ -1373,12 +1678,12 @@ impl PlayerView {
             p.pause();
         }
         match r {
-            Ok(()) => {
+            Ok(_) => {
                 toasts.ok("Clip renamed");
                 Some(Action::LibraryChanged)
             }
             Err(e) => {
-                toasts.err(format!("Rename failed: {e}"));
+                toasts.err(e);
                 None
             }
         }
@@ -1419,5 +1724,58 @@ impl PlayerView {
                 None
             }
         }
+    }
+}
+
+/// Taille de relecture GPU → CPU d'une image du lecteur : celle de l'affichage,
+/// sans dépasser la vidéo, réduite uniformément sous 1280×720 en lecture
+/// (−55 % de copie par image par rapport à 1080p) et sous 1920×1080 en pause,
+/// où l'image redevient nette pour l'inspection image par image.
+fn readback_size(disp_w: u32, disp_h: u32, (vw, vh): (u32, u32), playing: bool) -> (u32, u32) {
+    let (w, h) = (disp_w.min(vw).max(2), disp_h.min(vh).max(2));
+    let (cw, ch) = if playing { (1280.0, 720.0) } else { (1920.0, 1080.0) };
+    let k = (cw / w as f64).min(ch / h as f64).min(1.0);
+    ((w as f64 * k) as u32, (h as f64 * k) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn neighbor_clips_follow_gallery_order() {
+        use std::path::PathBuf;
+        let l: Vec<PathBuf> = ["a", "b", "c"].iter().map(PathBuf::from).collect();
+        assert_eq!(super::neighbor(&l, std::path::Path::new("b"), true), Some(PathBuf::from("c")));
+        assert_eq!(super::neighbor(&l, std::path::Path::new("b"), false), Some(PathBuf::from("a")));
+        assert_eq!(super::neighbor(&l, std::path::Path::new("a"), false), None);
+        assert_eq!(super::neighbor(&l, std::path::Path::new("c"), true), None);
+        assert_eq!(super::neighbor(&l, std::path::Path::new("z"), true), None);
+    }
+
+    #[test]
+    fn chapter_jumps() {
+        let ch: Vec<(f64, String)> = [0.0, 10.0, 25.0].iter().map(|&t| (t, String::new())).collect();
+        assert_eq!(super::chapter_jump(&ch, 3.0, true), Some(10.0));
+        assert_eq!(super::chapter_jump(&ch, 10.0, true), Some(25.0));
+        assert_eq!(super::chapter_jump(&ch, 30.0, true), None);
+        assert_eq!(super::chapter_jump(&ch, 12.0, false), Some(10.0));
+        assert_eq!(super::chapter_jump(&ch, 10.5, false), Some(0.0));
+        assert_eq!(super::chapter_jump(&ch, 0.5, false), None);
+        assert_eq!(super::chapter_span(&ch, 12.0, 40.0), Some((10.0, 25.0)));
+        assert_eq!(super::chapter_span(&ch, 30.0, 40.0), Some((25.0, 40.0)));
+        assert_eq!(super::chapter_span(&[], 3.0, 40.0), None);
+    }
+
+    use super::readback_size;
+
+    #[test]
+    fn readback_capped_while_playing_sharp_when_paused() {
+        // Fenêtre 4K sur un clip 1440p : 720p en lecture, 1080p en pause, ratio gardé.
+        assert_eq!(readback_size(3840, 2160, (2560, 1440), true), (1280, 720));
+        assert_eq!(readback_size(3840, 2160, (2560, 1440), false), (1920, 1080));
+        // Petite vue : jamais agrandie au-delà de l'affichage ni de la vidéo.
+        assert_eq!(readback_size(640, 360, (1920, 1080), true), (640, 360));
+        assert_eq!(readback_size(3000, 3000, (800, 600), false), (800, 600));
+        // Vidéo ultra-large : réduction uniforme.
+        assert_eq!(readback_size(3440, 1440, (3440, 1440), true), (1280, 535));
     }
 }

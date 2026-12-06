@@ -47,6 +47,8 @@ fn spawn_overlay_thread() -> mpsc::Sender<ToastMsg> {
 }
 
 const TOAST_W: i32 = 276;
+/// Au-delà, le texte est tronqué (« … »).
+const TOAST_MAX_W: i32 = 480;
 const TOAST_H: i32 = 58;
 const CORNER_R: f32 = 12.0;
 const HOLD_MS: u64 = 1_850;
@@ -63,22 +65,27 @@ fn overlay_loop(rx: mpsc::Receiver<ToastMsg>) {
             msg = newer;
         }
         'show: loop {
-            let pixels = render_toast_bgra(&msg.title, &msg.subtitle, msg.kind);
-            present_toast(hwnd, &pixels, 240);
+            let (pixels, w) = render_toast_bgra(&msg.title, &msg.subtitle, msg.kind);
+            present_toast(hwnd, &pixels, w, 240);
             let shown_at = Instant::now();
             loop {
                 pump_nonblocking();
-                match rx.try_recv() {
+                // Pendant l'affichage fixe, un réveil toutes les 50 ms suffit
+                // (messages de la fenêtre) ; 16 ms seulement pendant le fondu.
+                // Un nouveau toast réveille immédiatement le thread.
+                let elapsed = shown_at.elapsed().as_millis() as u64;
+                let wait = if elapsed < HOLD_MS { (HOLD_MS - elapsed).clamp(1, 50) } else { 16 };
+                match rx.recv_timeout(Duration::from_millis(wait)) {
                     Ok(newer) => {
                         msg = newer;
                         continue 'show;
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
                         // SAFETY: destruction de notre propre fenêtre sur son thread.
                         unsafe { let _ = DestroyWindow(hwnd); }
                         return;
                     }
-                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 let elapsed = shown_at.elapsed().as_millis() as u64;
                 if elapsed >= HOLD_MS + FADE_MS {
@@ -90,7 +97,6 @@ fn overlay_loop(rx: mpsc::Receiver<ToastMsg>) {
                     let alpha = ((1.0 - t).clamp(0.0, 1.0) * 240.0) as u8;
                     update_alpha(hwnd, alpha);
                 }
-                std::thread::sleep(Duration::from_millis(16));
             }
         }
     }
@@ -150,25 +156,75 @@ fn pump_nonblocking() {
     }
 }
 
-fn primary_work_top_right() -> (i32, i32) {
+fn primary_work_top_right(w: i32) -> (i32, i32) {
     let mut rc = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
     // SAFETY: SPI_GETWORKAREA écrit dans un RECT valide.
     unsafe {
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut rc as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     }
-    ((rc.right - TOAST_W - 20).max(rc.left + 8), rc.top + 20)
+    ((rc.right - w - 20).max(rc.left + 8), rc.top + 20)
 }
 
 /// Rendu BGRA 32 bits prémultiplié du toast : carte sombre WinRust + pastille + texte GDI.
-fn render_toast_bgra(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
-    let w = TOAST_W;
+/// Renvoie aussi la largeur : la carte s'élargit (jusqu'à `TOAST_MAX_W`) pour
+/// que le texte ne soit pas tronqué (« • disk almost full (850 MB left) »).
+fn render_toast_bgra(title: &str, subtitle: &str, kind: ToastKind) -> (Vec<u8>, i32) {
     let h = TOAST_H;
-    let mut out = vec![0u8; (w * h * 4) as usize];
+    let w;
+    let mut out;
 
     // SAFETY: création d'un DIB 32 bits top-down en mémoire, dessin GDI dessus, puis libération.
     unsafe {
         let screen_dc = GetDC(None);
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        let font_title = CreateFontW(
+            -15,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let font_sub = CreateFontW(
+            -12,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+
+        let has_sub = !subtitle.is_empty();
+        let mut title_w: Vec<u16> = title.encode_utf16().collect();
+        let mut sub_w: Vec<u16> = subtitle.encode_utf16().collect();
+        // Mesure du texte (DT_CALCRECT ne dessine rien) pour la largeur de la carte.
+        let old_font = SelectObject(mem_dc, font_title.into());
+        let mut tr = RECT::default();
+        DrawTextW(mem_dc, &mut title_w, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        let mut sr = RECT::default();
+        if has_sub {
+            SelectObject(mem_dc, font_sub.into());
+            DrawTextW(mem_dc, &mut sub_w, &mut sr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        w = toast_width(tr.right.max(sr.right));
+        out = vec![0u8; (w * h * 4) as usize];
+
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -188,7 +244,7 @@ fn render_toast_bgra(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
                 let old_bmp = SelectObject(mem_dc, bmp.into());
                 let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
                 // Fond uniforme #0E0E12 (BGRA) : le texte antialiasé GDI se fond proprement dedans.
-                for px in slice.chunks_exact_mut(4) {
+                for px in slice.as_chunks_mut::<4>().0 {
                     px[0] = 0x12; // B
                     px[1] = 0x0E; // G
                     px[2] = 0x0E; // R
@@ -196,68 +252,31 @@ fn render_toast_bgra(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
                 }
                 let _ = SetBkMode(mem_dc, TRANSPARENT);
 
-                let font_title = CreateFontW(
-                    -15,
-                    0,
-                    0,
-                    0,
-                    FW_SEMIBOLD.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    0,
-                    w!("Segoe UI"),
-                );
-                let font_sub = CreateFontW(
-                    -12,
-                    0,
-                    0,
-                    0,
-                    FW_NORMAL.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    0,
-                    w!("Segoe UI"),
-                );
-
-                let has_sub = !subtitle.is_empty();
-                let old_font = SelectObject(mem_dc, font_title.into());
+                SelectObject(mem_dc, font_title.into());
                 let _ = SetTextColor(mem_dc, COLORREF(0x00F6F6F9)); // #F9F6F6 → quasi blanc
-                let mut tr = RECT {
+                tr = RECT {
                     left: 36,
                     top: if has_sub { 11 } else { 19 },
                     right: w - 14,
                     bottom: if has_sub { 31 } else { 42 },
                 };
-                let mut title_w: Vec<u16> = title.encode_utf16().collect();
                 DrawTextW(mem_dc, &mut title_w, &mut tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 if has_sub {
                     SelectObject(mem_dc, font_sub.into());
                     let _ = SetTextColor(mem_dc, COLORREF(0x009B9393)); // gris doux
-                    let mut sr = RECT { left: 36, top: 32, right: w - 14, bottom: 50 };
-                    let mut sub_w: Vec<u16> = subtitle.encode_utf16().collect();
+                    sr = RECT { left: 36, top: 32, right: w - 14, bottom: 50 };
                     DrawTextW(mem_dc, &mut sub_w, &mut sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
-
-                SelectObject(mem_dc, old_font);
-                let _ = DeleteObject(font_title.into());
-                let _ = DeleteObject(font_sub.into());
 
                 out.copy_from_slice(slice);
                 SelectObject(mem_dc, old_bmp);
             }
             let _ = DeleteObject(bmp.into());
         }
+        SelectObject(mem_dc, old_font);
+        let _ = DeleteObject(font_title.into());
+        let _ = DeleteObject(font_sub.into());
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
     }
@@ -313,7 +332,13 @@ fn render_toast_bgra(title: &str, subtitle: &str, kind: ToastKind) -> Vec<u8> {
             out[idx + 3] = a;
         }
     }
-    out
+    (out, w)
+}
+
+/// Largeur de la carte pour un texte de `text` px (marge gauche 36 pour la
+/// pastille, 16 à droite), entre `TOAST_W` et `TOAST_MAX_W`.
+fn toast_width(text: i32) -> i32 {
+    (36 + text + 16).clamp(TOAST_W, TOAST_MAX_W)
 }
 
 fn rounded_rect_sdf(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
@@ -324,8 +349,8 @@ fn rounded_rect_sdf(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-fn present_toast(hwnd: HWND, bgra: &[u8], global_alpha: u8) {
-    let (px, py) = primary_work_top_right();
+fn present_toast(hwnd: HWND, bgra: &[u8], w: i32, global_alpha: u8) {
+    let (px, py) = primary_work_top_right(w);
     // SAFETY: UpdateLayeredWindow avec un DIB 32 bits valide ; jamais d'activation de fenêtre.
     unsafe {
         let screen_dc = GetDC(None);
@@ -333,7 +358,7 @@ fn present_toast(hwnd: HWND, bgra: &[u8], global_alpha: u8) {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: TOAST_W,
+                biWidth: w,
                 biHeight: -TOAST_H,
                 biPlanes: 1,
                 biBitCount: 32,
@@ -348,7 +373,7 @@ fn present_toast(hwnd: HWND, bgra: &[u8], global_alpha: u8) {
                 std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
                 let old = SelectObject(mem_dc, bmp.into());
                 let dst = POINT { x: px, y: py };
-                let sz = SIZE { cx: TOAST_W, cy: TOAST_H };
+                let sz = SIZE { cx: w, cy: TOAST_H };
                 let src = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
@@ -372,7 +397,7 @@ fn present_toast(hwnd: HWND, bgra: &[u8], global_alpha: u8) {
                     Some(HWND_TOPMOST),
                     px,
                     py,
-                    TOAST_W,
+                    w,
                     TOAST_H,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
@@ -395,5 +420,24 @@ fn update_alpha(hwnd: HWND, global_alpha: u8) {
     // SAFETY: mise à jour seule de l'opacité globale de la fenêtre layered existante.
     unsafe {
         let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rendu hors écran seulement (DIB en mémoire), aucune fenêtre affichée.
+    #[test]
+    fn toast_widens_to_fit_long_text() {
+        let (px, w) = render_toast_bgra("Clip saved", "30 s • Clipr", ToastKind::Success);
+        assert_eq!(w, TOAST_W);
+        assert_eq!(px.len(), (w * TOAST_H * 4) as usize);
+        let long = "30 s • VALORANT • chapter “Clip 2” • disk almost full (850 MB left)";
+        let (px, w) = render_toast_bgra("Clip saved", long, ToastKind::Success);
+        assert!(w > TOAST_W && w <= TOAST_MAX_W, "{w}");
+        assert_eq!(px.len(), (w * TOAST_H * 4) as usize);
+        let (_, w) = render_toast_bgra("Clip saved", &long.repeat(5), ToastKind::Success);
+        assert_eq!(w, TOAST_MAX_W);
     }
 }

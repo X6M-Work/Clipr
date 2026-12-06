@@ -73,6 +73,10 @@ pub struct H264Encoder {
     events: IMFMediaEventGenerator,
     provides_samples: bool,
     out_buf_size: u32,
+    /// Sample de sortie réutilisé quand c'est Clipr qui les fournit (évite un
+    /// buffer d'au moins 1 Mio alloué puis libéré à chaque image encodée).
+    spare: std::sync::Mutex<Option<IMFSample>>,
+    codec_api: Option<ICodecAPI>,
     pub name: String,
     pub codec: VideoCodec,
 }
@@ -140,15 +144,19 @@ impl H264Encoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
                 != 0;
 
+            tracing::debug!(provides_samples, flags = info.dwFlags, out_buf = info.cbSize, "tampons de sortie de l'encodeur");
             transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
+            let codec_api = transform.cast::<ICodecAPI>().ok();
             Ok(Self {
                 transform,
                 events,
                 provides_samples,
                 out_buf_size: info.cbSize.max(1 << 20),
+                spare: std::sync::Mutex::new(None),
+                codec_api,
                 name,
                 codec: cfg.codec,
             })
@@ -173,6 +181,14 @@ impl H264Encoder {
         })
     }
 
+    /// Demande que la prochaine image soumise soit une image-clé ; faux si
+    /// l'encodeur refuse le réglage.
+    pub fn force_key(&self) -> bool {
+        let Some(api) = &self.codec_api else { return false };
+        // SAFETY: VARIANT local valide pendant l'appel ; le MFT copie la valeur.
+        unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &var_u32(1)) }.is_ok()
+    }
+
     pub fn push(&self, sample: &IMFSample) -> Result<()> {
         // SAFETY: le sample est valide ; le MFT prend sa propre référence.
         unsafe { self.transform.ProcessInput(0, sample, 0) }.context("ProcessInput")
@@ -186,9 +202,20 @@ impl H264Encoder {
             let provided = if self.provides_samples {
                 None
             } else {
-                let s = MFCreateSample()?;
-                s.AddBuffer(&MFCreateMemoryBuffer(self.out_buf_size)?)?;
-                Some(s)
+                let spare = self.spare.lock().unwrap_or_else(|p| p.into_inner()).take();
+                match spare {
+                    Some(s) => {
+                        // Attributs (CleanPoint…) et longueur de l'image précédente effacés.
+                        s.DeleteAllItems()?;
+                        s.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                        Some(s)
+                    }
+                    None => {
+                        let s = MFCreateSample()?;
+                        s.AddBuffer(&MFCreateMemoryBuffer(self.out_buf_size)?)?;
+                        Some(s)
+                    }
+                }
             };
             let mut buf = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -215,7 +242,11 @@ impl H264Encoder {
             let pts = sample.GetSampleTime().unwrap_or(0);
             let duration = sample.GetSampleDuration().unwrap_or(0);
             let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-            Ok(Some(EncodedFrame { data: sample_bytes(&sample)?, pts, duration, key }))
+            let data = sample_bytes(&sample)?; // copie : le sample peut resservir
+            if !self.provides_samples && sample.GetBufferCount().is_ok_and(|n| n == 1) {
+                *self.spare.lock().unwrap_or_else(|p| p.into_inner()) = Some(sample);
+            }
+            Ok(Some(EncodedFrame { data, pts, duration, key }))
         }
     }
 
@@ -328,5 +359,7 @@ fn configure_codec(transform: &IMFTransform, cfg: H264Config) {
     set("GOP 1 s", &CODECAPI_AVEncMPVGOPSize, var_u32(cfg.fps));
     set("0 B-frame", &CODECAPI_AVEncMPVDefaultBPictureCount, var_u32(0));
     set("basse latence", &CODECAPI_AVLowLatencyMode, var_bool(true));
-    set("qualité/vitesse", &CODECAPI_AVEncCommonQualityVsSpeed, var_u32(33));
+    // CLIPR_QVS=0..100 : essai d'un autre compromis (0 = vitesse, 100 = qualité).
+    let qvs = std::env::var("CLIPR_QVS").ok().and_then(|v| v.parse::<u32>().ok()).map_or(33, |v| v.min(100));
+    set("qualité/vitesse", &CODECAPI_AVEncCommonQualityVsSpeed, var_u32(qvs));
 }

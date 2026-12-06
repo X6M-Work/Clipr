@@ -5,12 +5,15 @@ mod app;
 mod audio_mix;
 mod clock;
 mod config;
+mod diskring;
 mod favorites;
 mod gate;
 mod icon;
+mod inflight;
 mod logging;
 mod mux;
 mod packet;
+mod resume;
 mod paths;
 mod retention;
 mod ringbuf;
@@ -48,6 +51,28 @@ fn main() {
     }
 }
 
+/// `clipr --help`.
+const HELP: &str = "Clipr - instant replay & screen recorder
+
+  clipr                         open the library (starts the recorder if needed)
+  clipr <file>                  open a clip or screenshot in the library window
+  clipr --ui [file]             open the library window only
+  clipr --background            start the recorder only (Windows autostart)
+  clipr --quit                  stop the running recorder
+
+Editing (lossless unless noted):
+  clipr --trim <clip.mp4> <start_s> <end_s>
+  clipr --merge <a.mp4> <b.mp4> [...]      one chapter per clip
+  clipr --gif <clip.mp4> <start_s> <end_s> animated GIF (480 px, 15 fps)
+  clipr --edit <clip.mp4> <start_s> <end_s> [speed]   re-encoded
+  clipr --compress <clip.mp4> [MB=10] [start_s end_s]  re-encoded
+
+Diagnostics:
+  clipr --monitors | --verify <clip.mp4> | --capture-test N | --encode-test N
+  clipr --loopback-test N | --save-test N | --session-test N | --screenshot-test
+
+Settings: %APPDATA%\\Clipr\\config.toml  -  log: %APPDATA%\\Clipr\\clipr.log";
+
 fn run(args: &[String], cli_mode: bool) -> Result<()> {
     // Pixels physiques (un écran 1080p à 125 % n'est pas vu en 1536x864) :
     // conscience DPI par écran déclarée dans le manifeste (build.rs).
@@ -74,6 +99,54 @@ fn run(args: &[String], cli_mode: bool) -> Result<()> {
             let t = std::time::Instant::now();
             let st = trim::trim(src, &dst, a, b)?;
             println!("{} : {:.2} s, {} images, {:.1} Mo en {} ms", dst.display(), st.duration_s, st.video_frames, st.bytes as f64 / 1e6, t.elapsed().as_millis());
+            Ok(())
+        }
+        Some("--merge") => {
+            // Fusion sans perte : clipr --merge <a.mp4> <b.mp4> [...] (écrit <a>_merged.mp4).
+            let srcs: Vec<std::path::PathBuf> = args[1..].iter().map(std::path::PathBuf::from).collect();
+            anyhow::ensure!(srcs.len() >= 2, "usage : clipr --merge <clip1.mp4> <clip2.mp4> [...]");
+            let dst = trim::output_path_with_suffix(&srcs[0], "merged");
+            let t = std::time::Instant::now();
+            let st = trim::merge(&srcs, &dst)?;
+            println!("{} : {:.2} s, {} images, {:.1} Mo en {} ms", dst.display(), st.duration_s, st.video_frames, st.bytes as f64 / 1e6, t.elapsed().as_millis());
+            Ok(())
+        }
+        Some("--gif") => {
+            let (src, a, b) = (args.get(1), args.get(2), args.get(3));
+            let (Some(src), Some(a), Some(b)) = (src, a.and_then(|v| v.parse().ok()), b.and_then(|v| v.parse().ok())) else {
+                anyhow::bail!("usage : clipr --gif <clip.mp4> <début_s> <fin_s>");
+            };
+            let src = std::path::Path::new(src);
+            let dst = sys::gif::output_path(src);
+            let _com = ComGuard::init_mta()?;
+            let _mf = MfGuard::start()?;
+            let t = std::time::Instant::now();
+            let st = sys::gif::export_gif(src, &dst, &[(a, b)], 480, 15, &|_| true)?;
+            println!("{} : {:.1} Mo en {} ms", dst.display(), st.bytes as f64 / 1e6, t.elapsed().as_millis());
+            Ok(())
+        }
+        Some("--edit") => {
+            // Export édité : extrait [a, b) à la vitesse donnée (ex. 0.5 = ralenti).
+            let (src, a, b) = (args.get(1), args.get(2), args.get(3));
+            let speed = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            let (Some(src), Some(a), Some(b)) = (src, a.and_then(|v| v.parse().ok()), b.and_then(|v| v.parse().ok())) else {
+                anyhow::bail!("usage : clipr --edit <clip.mp4> <début_s> <fin_s> [vitesse]");
+            };
+            let src = std::path::Path::new(src);
+            let dst = trim::output_path_with_suffix(src, "edit");
+            let _com = ComGuard::init_mta()?;
+            let _mf = MfGuard::start()?;
+            let edit = sys::transcode::EditExport {
+                segments: vec![(a, b)],
+                speed,
+                game_volume: 100,
+                mic_volume: 100,
+                use_separate_mix: false,
+                watermark: None,
+            };
+            let t = std::time::Instant::now();
+            let st = sys::transcode::export_edited(src, &dst, &edit, &|_| true)?;
+            println!("{} : {:.1} Mo en {} ms", dst.display(), st.bytes as f64 / 1e6, t.elapsed().as_millis());
             Ok(())
         }
         Some("--compress") => {
@@ -120,7 +193,7 @@ fn run(args: &[String], cli_mode: bool) -> Result<()> {
                 priming: 0,
                 bitrate: 160_000,
             };
-            let snap = ringbuf::Snapshot { game: d.audio.clone(), mic: d.audio.clone(), audio: d.audio, video: d.video };
+            let snap = ringbuf::Snapshot { game: d.audio.clone(), mic: d.audio.clone(), audio: d.audio, video: d.video, pins: Vec::new() };
             let vt = mux::mp4::VideoTrack { width: d.width, height: d.height, skip: 0, codec: d.codec };
             mux::mp4::write_mp4(std::path::Path::new(dst), &snap, &vt, Some(&at))?;
             println!("{dst} écrit (2 pistes audio)");
@@ -148,9 +221,26 @@ fn run(args: &[String], cli_mode: bool) -> Result<()> {
         Some("--aac-test") => tests_cli::aac_test(),
         Some("--sync-test") => tests_cli::sync_test(&app_dir, parse_secs(args, 8)),
         Some("--save-test") => tests_cli::save_test(&app_dir, parse_secs(args, 10)),
+        Some("--session-test") => tests_cli::session_test(&app_dir, parse_secs(args, 8)),
+        Some("--recover-test") => {
+            let dir = paths::test_output_dir();
+            let per_game = std::env::var_os("CLIPR_PER_GAME").is_some();
+            for (p, st) in session::recover_orphans(&dir, true, per_game) {
+                println!("récupérée : {} ({:.1} s)", p.display(), st.duration_s);
+            }
+            Ok(())
+        }
         Some("--ui") => ui::run(&app_dir, args.get(1).map(std::path::PathBuf::from)),
         Some("--background") => run_app(&app_dir, false),
-        Some(other) => anyhow::bail!("option inconnue : {other}"),
+        Some("--help" | "-h" | "/?") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        // « Ouvrir avec » Clipr / glisser un fichier sur l'exe : le lecteur ou la visionneuse.
+        Some(file) if !file.starts_with('-') && paths::is_media(std::path::Path::new(file)) && std::path::Path::new(file).is_file() => {
+            ui::run(&app_dir, Some(std::path::PathBuf::from(file)))
+        }
+        Some(other) => anyhow::bail!("option inconnue : {other} (clipr --help pour la liste)"),
         None => {
             // Double-clic sur l'exe : ouvre l'interface, et démarre
             // l'enregistreur s'il ne tourne pas déjà.
@@ -180,7 +270,10 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
     let _mf = MfGuard::start()?;
     let cfg_path = Config::path(app_dir);
     let cfg = Config::load(app_dir);
-    tracing::info!(?cfg, "configuration chargée");
+    tracing::info!(cfg = ?cfg.redacted(), "configuration chargée");
+    if let Some(e) = Config::check(app_dir) {
+        sys::overlay::show_toast(cfg.overlay_notifications, "config.toml has an error", format!("Default settings used: {e}"), sys::overlay::ToastKind::Error);
+    }
 
     let ipc = sys::ipc::Server::new()?;
     // Le gestionnaire de raccourcis et l'icône créent des fenêtres cachées sur
@@ -195,6 +288,12 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
     let mut mic_hotkey = register_optional_hotkey(&hotkeys, &cfg.mic_hotkey, None);
     tray.set_mic_hotkey(&cfg.mic_hotkey, mic_hotkey.is_some() || cfg.mic_hotkey.is_empty());
     let mut rec_hotkey = register_optional_hotkey(&hotkeys, &cfg.record_hotkey, None);
+    let mut mark_hotkey = register_optional_hotkey(&hotkeys, &cfg.bookmark_hotkey, None);
+    let mut short_hotkey = register_optional_hotkey(&hotkeys, &cfg.short_clip_hotkey, None);
+    let mut pause_hotkey = register_optional_hotkey(&hotkeys, &cfg.pause_hotkey, None);
+    tray.set_pause_hotkey(&cfg.pause_hotkey, pause_hotkey.is_some());
+    tray.set_short_clip(cfg.short_clip_seconds, &cfg.short_clip_hotkey, short_hotkey.is_some() || cfg.short_clip_hotkey.is_empty());
+    tray.set_bookmark_hotkey(&cfg.bookmark_hotkey, mark_hotkey.is_some() || cfg.bookmark_hotkey.is_empty());
     tray.set_record_state(false, &cfg.record_hotkey, rec_hotkey.is_some() || cfg.record_hotkey.is_empty());
 
     let mut rec = Recorder::new(cfg);
@@ -209,7 +308,17 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
     // Exécutable déplacé : démarrage auto et menu Démarrer repointés (hors du
     // chemin critique du démarrage).
     let out_dir = rec.config().output_dir.clone();
+    let toasts = rec.config().overlay_notifications;
+    let by_game = rec.config().name_by_game;
+    let per_game = rec.config().folder_per_game;
+    let limits = (rec.config().max_storage_gb, rec.config().max_age_days);
     let _ = std::thread::Builder::new().name("clipr-integrations".into()).spawn(move || {
+        // Session interrompue (plantage, coupure de courant) : remuxée telle quelle.
+        for (path, st) in session::recover_orphans(&out_dir, by_game, per_game) {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let sub = format!("{} • {name}", app::toast_duration(st.duration_s));
+            sys::overlay::show_toast(toasts, "Session recovered", sub, sys::overlay::ToastKind::Success);
+        }
         if let Ok(_com) = sys::com::ComGuard::init_mta() {
             sys::shell::repair_integrations();
         }
@@ -218,14 +327,32 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
         if n > 0 {
             tracing::info!(n, "fichiers partiels abandonnés supprimés");
         }
+        // Limites de stockage (taille, âge) appliquées aussi au démarrage :
+        // les clips trop vieux partent même sans nouvelle sauvegarde.
+        retention::enforce(&out_dir, limits.0, limits.1, std::path::Path::new(""));
     });
     let started = std::time::Instant::now();
     let mut trimmed = false;
     let mut last_mem_log = Instant::now();
     let mut last_game_poll = Instant::now();
+    let mut last_retention = Instant::now();
+    // Jeu reconnu, partagé avec la fenêtre (fichier réécrit seulement s'il change).
+    let mut shown_game: Option<String> = None;
+    paths::write_current_game(app_dir, None);
+    let mut tray_session = false;
 
+    // Les commandes de l'interface, les raccourcis et le menu du tray
+    // réveillent la boucle immédiatement ; le délai ne sert qu'aux tâches
+    // périodiques : détection de jeu et santé du pipeline (1 s), rien en
+    // pause (5 s).
+    let ipc_handles = ipc.handles();
     loop {
-        if !sys::pump_messages(Duration::from_millis(250)) {
+        let mut wait = Duration::from_secs(if rec.is_paused() { 5 } else { 1 });
+        if !trimmed {
+            wait = wait.min(Duration::from_secs(15).saturating_sub(started.elapsed()).max(Duration::from_millis(50)));
+        }
+        let (alive, fired) = sys::pump_messages_or(wait, &ipc_handles);
+        if !alive {
             break; // WM_QUIT
         }
         let mut actions: Vec<tray::TrayAction> = Vec::new();
@@ -241,12 +368,18 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                 actions.push(tray::TrayAction::Screenshot);
             } else if rec_hotkey.is_some_and(|h| h.id() == ev.id()) {
                 actions.push(tray::TrayAction::ToggleRecord);
+            } else if mark_hotkey.is_some_and(|h| h.id() == ev.id()) {
+                actions.push(tray::TrayAction::Bookmark);
+            } else if short_hotkey.is_some_and(|h| h.id() == ev.id()) {
+                actions.push(tray::TrayAction::SaveShortClip);
+            } else if pause_hotkey.is_some_and(|h| h.id() == ev.id()) {
+                actions.push(tray::TrayAction::TogglePause);
             }
         }
         while let Some(a) = tray.poll() {
             actions.push(a);
         }
-        for cmd in ipc.poll() {
+        for cmd in fired.and_then(|i| ipc.cmd_at(i)).into_iter().chain(ipc.poll()) {
             actions.push(match cmd {
                 sys::ipc::Cmd::Quit => tray::TrayAction::Quit,
                 sys::ipc::Cmd::Reload => tray::TrayAction::ReloadConfig,
@@ -254,6 +387,8 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                 sys::ipc::Cmd::SaveClip => tray::TrayAction::SaveClip,
                 sys::ipc::Cmd::ToggleMic => tray::TrayAction::ToggleMic,
                 sys::ipc::Cmd::ToggleRecord => tray::TrayAction::ToggleRecord,
+                sys::ipc::Cmd::Bookmark => tray::TrayAction::Bookmark,
+                sys::ipc::Cmd::SaveShortClip => tray::TrayAction::SaveShortClip,
             });
         }
         let mut quit = false;
@@ -261,11 +396,13 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
             match action {
                 tray::TrayAction::OpenUi => sys::shell::launch_ui(),
                 tray::TrayAction::OpenLatest => sys::shell::open_latest_clip(&rec.config().output_dir),
-                tray::TrayAction::SaveClip => {
+                tray::TrayAction::SaveClip | tray::TrayAction::SaveShortClip => {
                     if rec.is_paused() {
                         // En pause rien n'est enregistré : on le signale.
                         tracing::info!("clip demandé pendant la pause : ignoré");
                         sys::beep_error();
+                    } else if matches!(action, tray::TrayAction::SaveShortClip) {
+                        rec.save_short_clip();
                     } else {
                         rec.save_clip();
                     }
@@ -282,10 +419,18 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                         rec_hotkey.is_some() || rec.config().record_hotkey.is_empty(),
                     );
                 }
+                tray::TrayAction::Bookmark => rec.bookmark(),
                 tray::TrayAction::TogglePause => {
                     if let Err(e) = rec.set_paused(!rec.is_paused()) {
                         tracing::error!("reprise impossible : {e:#}");
                     }
+                    // Retour visible en jeu (raccourci) : état après bascule.
+                    let (title, sub) = if rec.is_paused() {
+                        ("Recording paused", "Nothing is captured until you resume")
+                    } else {
+                        ("Recording resumed", "")
+                    };
+                    sys::overlay::show_toast(rec.config().overlay_notifications, title, sub, sys::overlay::ToastKind::Success);
                 }
                 tray::TrayAction::ToggleMic => {
                     let mut c = rec.config().clone();
@@ -320,7 +465,10 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                 }
                 tray::TrayAction::ReloadConfig => {
                     let c = Config::load(app_dir);
-                    tracing::info!(?c, "configuration rechargée");
+                    tracing::info!(cfg = ?c.redacted(), "configuration rechargée");
+                    if let Some(e) = Config::check(app_dir) {
+                        sys::overlay::show_toast(c.overlay_notifications, "config.toml has an error", format!("Default settings used: {e}"), sys::overlay::ToastKind::Error);
+                    }
                     // Raccourci changé, ou refusé jusqu'ici (l'autre appli a pu
                     // le libérer) : nouvelle tentative.
                     if c.hotkey != rec.config().hotkey || hotkey.is_none() {
@@ -344,6 +492,18 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
                             rec_hotkey.is_some() || c.record_hotkey.is_empty(),
                         );
                     }
+                    if c.bookmark_hotkey != rec.config().bookmark_hotkey || mark_hotkey.is_none() {
+                        mark_hotkey = register_optional_hotkey(&hotkeys, &c.bookmark_hotkey, mark_hotkey);
+                        tray.set_bookmark_hotkey(&c.bookmark_hotkey, mark_hotkey.is_some() || c.bookmark_hotkey.is_empty());
+                    }
+                    if c.short_clip_hotkey != rec.config().short_clip_hotkey || short_hotkey.is_none() {
+                        short_hotkey = register_optional_hotkey(&hotkeys, &c.short_clip_hotkey, short_hotkey);
+                    }
+                    if c.pause_hotkey != rec.config().pause_hotkey || pause_hotkey.is_none() {
+                        pause_hotkey = register_optional_hotkey(&hotkeys, &c.pause_hotkey, pause_hotkey);
+                    }
+                    tray.set_pause_hotkey(&c.pause_hotkey, pause_hotkey.is_some());
+                    tray.set_short_clip(c.short_clip_seconds, &c.short_clip_hotkey, short_hotkey.is_some() || c.short_clip_hotkey.is_empty());
                     tray.set_mic(c.microphone);
                     if let Err(e) = rec.apply_config(c) {
                         tracing::error!("{e:#}");
@@ -358,16 +518,47 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
         if quit {
             break;
         }
-        if last_game_poll.elapsed() >= Duration::from_secs(1) {
+        // Session arrêtée hors du menu (pause, fin du jeu) : menu à jour.
+        if rec.is_session_recording() != tray_session {
+            tray_session = rec.is_session_recording();
+            let hk = &rec.config().record_hotkey;
+            tray.set_record_state(tray_session, hk, rec_hotkey.is_some() || hk.is_empty());
+            ipc.set_recording(tray_session);
+        }
+        if last_game_poll.elapsed() >= Duration::from_millis(900) {
             last_game_poll = Instant::now();
+            if rec.tick_lock() {
+                tray.set_state(!rec.is_paused(), &rec.status());
+                ipc.set_paused(rec.is_paused());
+            }
             if rec.tick_game_detection() {
                 tray.set_state(!rec.is_paused(), &rec.status());
+            } else {
+                // Durée de session, jeu détecté ou quitté : envoyée si elle a changé.
+                tray.set_tooltip(&rec.status());
+            }
+            let game = rec.game_name().filter(|_| !rec.is_paused()).map(str::to_owned);
+            if game != shown_game {
+                paths::write_current_game(app_dir, game.as_deref());
+                shown_game = game;
             }
         }
         rec.health_check();
         if !trimmed && started.elapsed() > Duration::from_secs(15) {
             sys::trim_working_set();
             trimmed = true;
+        }
+        // Âge max des clips : revérifié toutes les 6 h quand l'enregistreur
+        // tourne des jours sans sauvegarder (hors boucle : lecture du dossier).
+        if last_retention.elapsed() > Duration::from_secs(6 * 3600) {
+            last_retention = Instant::now();
+            let c = rec.config();
+            if c.max_age_days > 0 {
+                let (dir, gb, days) = (c.output_dir.clone(), c.max_storage_gb, c.max_age_days);
+                let _ = std::thread::Builder::new()
+                    .name("clipr-retention".into())
+                    .spawn(move || retention::enforce(&dir, gb, days, std::path::Path::new("")));
+            }
         }
         // Bilan mémoire périodique : distingue le contenu du buffer (qui suit
         // la complexité de l'image) d'une éventuelle fuite.
@@ -385,6 +576,7 @@ fn run_app(app_dir: &std::path::Path, open_ui: bool) -> Result<()> {
         }
     }
     rec.stop();
+    paths::write_current_game(app_dir, None);
     if let Some(h) = hotkey {
         let _ = hotkeys.unregister(h);
     }
