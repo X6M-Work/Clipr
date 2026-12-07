@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- **Clips had no system sound on some headsets**: when Windows refuses to record an output device (seen on a JBL Quantum headset in virtual 7.1 mode, error `0x887C001E`, even in the device's own format), Clipr kept retrying every 2 s and saved clips with a silent track. It now falls back to recording the sound of every app except Clipr itself, whatever the output device, and tries the device again when the default output changes.
+
 ### Performance
 - **The library window uses far less memory**: about 13 MB in Task Manager once the gallery is shown (36–37 MB before) and ~49 MB committed (~53.5 MB), measured on a gallery of 16 clips. Nothing changes on screen:
   - Windows fonts are mapped from disk instead of copied into memory (−3.3 MB), and their pages are shared with other programs.

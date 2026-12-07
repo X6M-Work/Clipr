@@ -239,6 +239,9 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
         };
 
         let desired_pid = if cfg.game_audio_only { target_pid.load(Ordering::Relaxed) } else { 0 };
+        // Repli « toutes les applications » actif : il couvre déjà la sortie
+        // des communications, son loopback doublerait ce son.
+        let all_apps = slots.iter().any(|s| s.source.as_ref().is_some_and(|s| s.all_apps));
         for slot in &mut slots {
             match slot.kind {
                 SourceKind::SystemLoopback => {
@@ -257,6 +260,10 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                     }
                 }
                 SourceKind::CommunicationsLoopback => {
+                    if all_apps {
+                        slot.source = None;
+                        continue;
+                    }
                     // Ouvre uniquement si le périphérique de communication diffère de eConsole.
                     match (slot.source.as_ref(), cur_comm_id.as_deref()) {
                         (Some(_), None) => {
@@ -303,7 +310,15 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                     }
                     SourceKind::SystemLoopback => {
                         slot.active_pid = 0;
-                        AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device)
+                        AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device).or_else(|e| {
+                            tracing::warn!("loopback de la sortie refusé ({e:#}), repli sur le son de toutes les applications");
+                            let mut s = AudioSource::open_all_apps_loopback()?;
+                            // Sortie par défaut d'origine : en changer retente le loopback normal.
+                            if cfg.output_device.is_empty() {
+                                s.device_id = cur_console_id.clone().unwrap_or_default();
+                            }
+                            Ok(s)
+                        })
                     }
                     SourceKind::CommunicationsLoopback => {
                         let Some(id) = cur_comm_id.as_deref() else { continue };

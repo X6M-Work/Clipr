@@ -165,6 +165,9 @@ pub fn list_devices(capture: bool) -> Vec<AudioDevice> {
 pub struct AudioSource {
     pub kind: SourceKind,
     pub device_id: String,
+    /// Repli « toutes les applications sauf Clipr » (process loopback en
+    /// exclusion) : couvre aussi les autres sorties, dont celle des communications.
+    pub all_apps: bool,
     client: IAudioClient,
     capture: IAudioCaptureClient,
     clock: SourceClock,
@@ -216,7 +219,7 @@ impl AudioSource {
         if pid == 0 {
             bail!("PID nul pour process loopback");
         }
-        let client = activate_process_loopback_client(pid)?;
+        let client = activate_process_loopback_client(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?;
         let label = format!("PID {pid} (process loopback)");
         let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -227,7 +230,7 @@ impl AudioSource {
             Err(_) => {
                 // Repli sans AUTOCONVERTPCM si le driver loopback n'accepte que LOOPBACK pur.
                 // SAFETY: réessai avec un nouveau client activé proprement.
-                let client2 = activate_process_loopback_client(pid)?;
+                let client2 = activate_process_loopback_client(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)?;
                 unsafe {
                     Self::init_client(
                         SourceKind::SystemLoopback,
@@ -239,6 +242,28 @@ impl AudioSource {
                 }
             }
         }
+    }
+
+    /// Son de toutes les applications sauf Clipr (process loopback en
+    /// exclusion, Windows 11), quel que soit le périphérique de sortie. Repli
+    /// quand Windows refuse le loopback d'une sortie : certains casques en mode
+    /// 7.1 virtuel (JBL Quantum, pilotes de son spatial) renvoient
+    /// `0x887C001E` à `IAudioClient::Initialize`, même au format natif.
+    pub fn open_all_apps_loopback() -> Result<Self> {
+        let pid = std::process::id();
+        let mode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+        let label = "toutes les applications sauf Clipr (process loopback)";
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        // SAFETY: clients WASAPI activés sur ce thread MTA, un par essai.
+        let mut src = unsafe {
+            Self::init_client(SourceKind::SystemLoopback, String::new(), activate_process_loopback_client(pid, mode)?, flags, label)
+                .or_else(|_| {
+                    let client = activate_process_loopback_client(pid, mode)?;
+                    Self::init_client(SourceKind::SystemLoopback, String::new(), client, AUDCLNT_STREAMFLAGS_LOOPBACK, label)
+                })?
+        };
+        src.all_apps = true;
+        Ok(src)
     }
 
     unsafe fn init_client(
@@ -275,6 +300,7 @@ impl AudioSource {
             max_lead: None,
             gate: None,
             scratch: Vec::new(),
+            all_apps: false,
         })
     }
 
@@ -378,13 +404,13 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     }
 }
 
-fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient> {
+fn activate_process_loopback_client(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<IAudioClient> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: mode,
             },
         },
     };
@@ -466,5 +492,24 @@ mod tests {
         assert!(!w.take_changed());
         // Même réponse que la requête directe (aucun périphérique → None des deux côtés).
         assert_eq!(w.default_id(false, false), super::default_device_id(false, false));
+    }
+
+    /// Le repli « toutes les applications » s'ouvre (Windows 11, aucune lecture).
+    #[test]
+    #[ignore]
+    fn all_apps_loopback_opens() {
+        let _com = crate::sys::com::ComGuard::init_mta().unwrap();
+        let mut src = super::AudioSource::open_all_apps_loopback().expect("process loopback en exclusion");
+        assert!(src.all_apps && src.device_id.is_empty());
+        // Lecture d'une seconde : rien n'est gardé, seul le niveau est affiché.
+        let mut mix = crate::audio_mix::MixBuf::new(crate::audio_mix::ticks_to_index(crate::clock::now_100ns()) - crate::audio_mix::RATE / 5);
+        let mut pcm = Vec::new();
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            src.read_into(&mut mix, None, 100, false, false).expect("lecture");
+            mix.take_until(crate::audio_mix::ticks_to_index(crate::clock::now_100ns()) - crate::audio_mix::RATE / 5, &mut pcm);
+        }
+        let peak = pcm.iter().map(|v: &i16| v.unsigned_abs()).max().unwrap_or(0);
+        println!("{} échantillons, pic {peak}", pcm.len());
     }
 }
