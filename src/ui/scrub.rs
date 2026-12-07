@@ -4,7 +4,13 @@
 //!
 //! Galerie : une seule carte à la fois, après un court arrêt du pointeur ;
 //! quitter la carte annule le décodage et libère ses images.
+//!
+//! Les images décodées restent de simples pixels en mémoire : une seule
+//! texture, celle de l'image affichée, est envoyée au GPU (le pilote OpenGL
+//! garde environ deux copies de chaque texture en mémoire du processus, une
+//! texture par image doublerait ou triplerait la mémoire de l'aperçu).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -29,7 +35,10 @@ pub struct HoverScrub {
     job: Option<Receiver<(usize, Vec<u8>)>>,
     cancel: Arc<AtomicBool>,
     /// Une place par tranche du clip, remplie au fil du décodage.
-    frames: Vec<Option<egui::TextureHandle>>,
+    frames: Vec<Option<Arc<egui::ColorImage>>>,
+    /// Texture de l'image affichée (rang, texture), mise à jour quand le pointeur change de tranche.
+    shown: RefCell<Option<(usize, egui::TextureHandle)>>,
+    ctx: egui::Context,
     size: (u32, u32),
     dwell: Duration,
     started: bool,
@@ -42,13 +51,15 @@ impl Drop for HoverScrub {
 }
 
 impl HoverScrub {
-    fn new(path: PathBuf, count: usize, size: (u32, u32), dwell: Duration) -> Self {
+    fn new(path: PathBuf, count: usize, size: (u32, u32), dwell: Duration, ctx: &egui::Context) -> Self {
         Self {
             path,
             since: Instant::now(),
             job: None,
             cancel: Arc::new(AtomicBool::new(false)),
             frames: vec![None; count],
+            shown: RefCell::new(None),
+            ctx: ctx.clone(),
             size,
             dwell,
             started: false,
@@ -56,24 +67,40 @@ impl HoverScrub {
     }
 
     /// Aperçu de la timeline du lecteur (décodé au premier survol).
-    pub fn for_timeline(path: PathBuf) -> Self {
-        Self::new(path, TIMELINE_FRAMES, TIMELINE_SIZE, Duration::ZERO)
+    pub fn for_timeline(path: PathBuf, ctx: &egui::Context) -> Self {
+        Self::new(path, TIMELINE_FRAMES, TIMELINE_SIZE, Duration::ZERO, ctx)
     }
 
     /// Image à montrer pour ce clip quand le pointeur est à `frac` (0..=1) de
     /// la largeur de la miniature.
-    pub fn frame(&self, path: &Path, frac: f32) -> Option<&egui::TextureHandle> {
+    pub fn frame(&self, path: &Path, frac: f32) -> Option<egui::TextureId> {
         if self.path != path {
             return None;
         }
         // Tranche pas encore décodée : la plus proche déjà prête.
         let i = frame_index(frac, self.frames.len());
-        self.frames
+        let (j, img) = self
+            .frames
             .iter()
             .enumerate()
-            .filter_map(|(j, f)| f.as_ref().map(|f| (j.abs_diff(i), f)))
-            .min_by_key(|(d, _)| *d)
-            .map(|(_, f)| f)
+            .filter_map(|(j, f)| f.as_ref().map(|f| (j, f)))
+            .min_by_key(|(j, _)| j.abs_diff(i))?;
+        let mut shown = self.shown.borrow_mut();
+        match &mut *shown {
+            Some((k, tex)) => {
+                if *k != j {
+                    tex.set(img.clone(), egui::TextureOptions::LINEAR);
+                    *k = j;
+                }
+                Some(tex.id())
+            }
+            None => {
+                let tex = self.ctx.load_texture("scrub", img.clone(), egui::TextureOptions::LINEAR);
+                let id = tex.id();
+                *shown = Some((j, tex));
+                Some(id)
+            }
+        }
     }
 
     /// Lance le décodage quand il est temps et reçoit les images prêtes.
@@ -99,8 +126,7 @@ impl HoverScrub {
                     Ok((i, f)) => {
                         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
                         if i < self.frames.len() && f.len() == w * h * 4 {
-                            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &f);
-                            self.frames[i] = Some(ctx.load_texture(format!("scrub:{i}"), img, egui::TextureOptions::LINEAR));
+                            self.frames[i] = Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied([w, h], &f)));
                             ctx.request_repaint();
                         }
                     }
@@ -127,7 +153,7 @@ pub fn update(scrub: &mut Option<HoverScrub>, hovered: Option<&Path>, ctx: &egui
         None => *scrub = None,
         Some(p) => {
             if scrub.as_ref().is_none_or(|s| s.path != p) {
-                *scrub = Some(HoverScrub::new(p.to_path_buf(), CARD_FRAMES, (THUMB_W, THUMB_H), CARD_DWELL));
+                *scrub = Some(HoverScrub::new(p.to_path_buf(), CARD_FRAMES, (THUMB_W, THUMB_H), CARD_DWELL, ctx));
             }
             if let Some(s) = scrub {
                 s.poll(ctx);

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+- **The library window uses far less memory**: about 13 MB in Task Manager once the gallery is shown (36–37 MB before) and ~49 MB committed (~53.5 MB), measured on a gallery of 16 clips. Nothing changes on screen:
+  - Windows fonts are mapped from disk instead of copied into memory (−3.3 MB), and their pages are shared with other programs.
+  - The font atlas texture is capped at 4096 px wide instead of the GPU's maximum (16 384 px): 1.5 MB less, and less in the OpenGL driver's copies.
+  - The hover preview (gallery cards and player timeline) keeps its decoded frames as plain pixels and uploads only the frame shown to the GPU, instead of one texture per frame (the OpenGL driver keeps about two copies of each texture).
+  - At most 64 gallery thumbnails stay loaded (96 before), ~30 MB at worst.
+  - The window gives unused pages back to Windows 5 s after opening, 2 s after losing focus or closing the player or screenshot viewer (at most every 30 s); pages still needed come back from RAM without disk access.
+- `clipr --ui-probe <dir> [s] [file]` opens the library window off-screen on a test folder (config, log and thumbnail cache inside it) and writes a memory breakdown to its log before closing, to measure the window's footprint.
+
 ## 0.3.0
 
 ### Added

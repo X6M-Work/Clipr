@@ -70,13 +70,22 @@ Editing (lossless unless noted):
 Diagnostics:
   clipr --monitors | --verify <clip.mp4> | --capture-test N | --encode-test N
   clipr --loopback-test N | --save-test N | --session-test N | --screenshot-test
+  clipr --ui-probe <dir> [s=20] [file]   library window off-screen, memory in <dir>\\clipr.log
 
 Settings: %APPDATA%\\Clipr\\config.toml  -  log: %APPDATA%\\Clipr\\clipr.log";
 
 fn run(args: &[String], cli_mode: bool) -> Result<()> {
     // Pixels physiques (un écran 1080p à 125 % n'est pas vu en 1536x864) :
     // conscience DPI par écran déclarée dans le manifeste (build.rs).
-    let app_dir = paths::app_dir()?;
+    // `--ui-probe` : tout (config, log, caches) dans le dossier d'essai.
+    let app_dir = match (args.first().map(String::as_str), args.get(1)) {
+        (Some("--ui-probe"), Some(dir)) => {
+            std::fs::create_dir_all(dir)?;
+            paths::set_cache_root(std::path::PathBuf::from(dir).join("cache"));
+            std::path::PathBuf::from(dir)
+        }
+        _ => paths::app_dir()?,
+    };
     logging::init(&app_dir, cli_mode || cfg!(debug_assertions))?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Clipr démarre");
 
@@ -231,6 +240,12 @@ fn run(args: &[String], cli_mode: bool) -> Result<()> {
             Ok(())
         }
         Some("--ui") => ui::run(&app_dir, args.get(1).map(std::path::PathBuf::from)),
+        // Mesure mémoire de la fenêtre, hors écran, avec un dossier d'essai.
+        Some("--ui-probe") => {
+            args.get(1).context("--ui-probe <dossier> [s] [fichier]")?;
+            let secs = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
+            ui::probe(&app_dir, secs, args.get(3).map(std::path::PathBuf::from))
+        }
         Some("--background") => run_app(&app_dir, false),
         Some("--help" | "-h" | "/?") => {
             println!("{HELP}");

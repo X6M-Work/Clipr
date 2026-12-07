@@ -50,6 +50,7 @@ fn tex_options() -> egui::TextureOptions {
 /// Résolution maximale chargée (au-delà, réduite : mémoire bornée).
 const MAX_W: u32 = 3840;
 const MAX_H: u32 = 2160;
+const _: () = assert!(MAX_W as usize <= super::MAX_TEXTURE_SIDE && MAX_H as usize <= super::MAX_TEXTURE_SIDE);
 
 impl ImageView {
     pub fn open(path: PathBuf, ctx: &egui::Context) -> Self {

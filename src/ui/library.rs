@@ -45,9 +45,11 @@ pub struct Clip {
 /// Délai après lequel la miniature d'un clip sorti de l'écran est libérée
 /// (elle revient du cache disque en quelques ms).
 const THUMB_EVICT: Duration = Duration::from_secs(20);
-/// Plafond de miniatures chargées (320×180 RGBA ≈ 230 Ko chacune, ~22 Mo) :
-/// au-delà, les moins récemment vues sont libérées même avant `THUMB_EVICT`.
-const MAX_THUMBS: usize = 96;
+/// Plafond de miniatures chargées (320×180 RGBA ≈ 230 Ko de texture, mais
+/// ~460 Ko de mémoire du processus avec les copies du pilote OpenGL) : au-delà,
+/// les moins récemment vues sont libérées même avant `THUMB_EVICT`. Assez
+/// pour une galerie compacte en plein écran, et ~30 Mo au pire.
+const MAX_THUMBS: usize = 64;
 /// Une demande pas encore servie est annulée si la carte sort de l'écran
 /// plus longtemps que ce délai (défilement rapide d'une grande galerie).
 const STALE_REQUEST: Duration = Duration::from_secs(2);

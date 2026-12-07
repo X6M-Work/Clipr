@@ -16,14 +16,16 @@ pub const OK: Color32 = Color32::from_rgb(74, 222, 128);
 pub const REC: Color32 = Color32::from_rgb(239, 68, 68);
 pub const WARN: Color32 = Color32::from_rgb(234, 179, 8);
 
-/// Polices de Windows (lues sur le disque, rien d'embarqué dans l'exe) :
-/// Segoe UI pour le texte, Segoe UI Symbol pour les symboles géométriques.
+/// Polices de Windows (rien d'embarqué dans l'exe) : Segoe UI pour le texte,
+/// Segoe UI Symbol pour les symboles géométriques. Projetées en mémoire
+/// plutôt que copiées : 3,3 Mo de moins en mémoire privée, et les pages
+/// sont partagées avec les autres programmes qui affichent ces polices.
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())).join("Fonts");
     let mut add = |name: &str, file: &str, first: bool| {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
-            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        if let Some(bytes) = crate::sys::map_file_static(&dir.join(file)) {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
             for (fam, front) in [(egui::FontFamily::Proportional, first), (egui::FontFamily::Monospace, false)] {
                 let list = fonts.families.entry(fam).or_default();
                 if front {

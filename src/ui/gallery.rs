@@ -1008,7 +1008,7 @@ fn clip_card(
     // Aperçu au survol : l'image du clip sous le pointeur, et sa position.
     let scrubbing = scrub_frame(scrub, clip, &resp, trect);
     if let Some((t, frac)) = scrubbing {
-        egui::Image::new((t.id(), trect.size()))
+        egui::Image::new((t, trect.size()))
             .corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 })
             .paint_at(ui, trect);
         let x = trect.left() + trect.width() * frac;
@@ -1243,12 +1243,12 @@ fn clip_card(
 }
 
 /// Image d'aperçu à peindre sur la miniature, et position du pointeur (0..=1).
-fn scrub_frame<'a>(
-    scrub: Option<&'a super::scrub::HoverScrub>,
+fn scrub_frame(
+    scrub: Option<&super::scrub::HoverScrub>,
     clip: &library::Clip,
     resp: &egui::Response,
     trect: egui::Rect,
-) -> Option<(&'a egui::TextureHandle, f32)> {
+) -> Option<(egui::TextureId, f32)> {
     let pos = resp.hover_pos().filter(|p| trect.contains(*p))?;
     let frac = ((pos.x - trect.left()) / trect.width().max(1.0)).clamp(0.0, 1.0);
     scrub?.frame(&clip.path, frac).map(|t| (t, frac))

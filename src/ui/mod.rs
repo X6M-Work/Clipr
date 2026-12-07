@@ -24,6 +24,14 @@ use crate::sys::ipc;
 use library::Library;
 use style::{fmt_size, ACCENT, BG, BORDER, BORDER_HOVER, CARD, CARD_HOVER, MUTED, OK, PANEL, REC, SIDEBAR, TEXT, WARN};
 
+/// Plus grand côté d'une texture : atlas des polices compris (voir
+/// `raw_input_hook`). Toutes les images affichées restent en dessous
+/// (captures plafonnées à 3840 × 2160, lecture vidéo à 1920 × 1080).
+pub const MAX_TEXTURE_SIDE: usize = 4096;
+
+/// Délai minimal entre deux allègements du working set (`trim_working_set`).
+const TRIM_EVERY: Duration = Duration::from_secs(30);
+
 /// Sous ce seuil, l'espace libre du disque des clips est signalé en orange.
 const LOW_DISK: u64 = 5_000_000_000;
 
@@ -41,26 +49,44 @@ pub fn run(app_dir: &Path, open: Option<PathBuf>) -> Result<()> {
     if crate::sys::shell::focus_ui() {
         return Ok(()); // déjà ouverte : ramenée au premier plan
     }
+    launch(app_dir, open, None)
+}
+
+/// Mesure mémoire (`clipr --ui-probe <dossier> <s> [fichier]`) : la vraie
+/// fenêtre, hors de l'écran, sans barre des tâches ni activation, avec la
+/// configuration et les clips de `<dossier>`, fermée au bout de `<s>` s.
+/// N'écoute pas les demandes de l'enregistreur (« Play latest clip »).
+pub fn probe(app_dir: &Path, secs: u64, open: Option<PathBuf>) -> Result<()> {
+    launch(app_dir, open, Some(Instant::now() + Duration::from_secs(secs)))
+}
+
+fn launch(app_dir: &Path, open: Option<PathBuf>, probe_until: Option<Instant>) -> Result<()> {
     // MTA pour Media Foundation ; le glisser-déposer de winit (qui exige
     // OleInitialize en STA sur ce thread) est donc désactivé.
     let _com = crate::sys::com::ComGuard::init_mta()?;
     let _mf = crate::sys::com::MfGuard::start()?;
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(crate::sys::shell::UI_TITLE)
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([860.0, 540.0])
-            .with_drag_and_drop(false)
-            .with_icon(app_icon()),
-        ..Default::default()
-    };
+    let title = if probe_until.is_some() { "Clipr memory probe" } else { crate::sys::shell::UI_TITLE };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([1240.0, 780.0])
+        .with_min_inner_size([860.0, 540.0])
+        .with_drag_and_drop(false)
+        .with_icon(app_icon());
+    if probe_until.is_some() {
+        viewport = viewport.with_position([-30000.0, -30000.0]).with_taskbar(false).with_active(false);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     let dir = app_dir.to_path_buf();
     eframe::run_native(
-        crate::sys::shell::UI_TITLE,
+        title,
         options,
         Box::new(move |cc| {
             style::apply(&cc.egui_ctx);
             let mut app = ClipApp::new(dir, cc.egui_ctx.clone());
+            if probe_until.is_some() {
+                app.inbox = None;
+                app.probe_until = probe_until;
+            }
             if let Some(p) = open {
                 app.open_clip(p);
             }
@@ -316,6 +342,8 @@ struct ClipApp {
     hotkey_failed: bool,
     /// Demandes « dernier clip » venues de l'icône de notification.
     inbox: Option<ipc::UiInbox>,
+    /// Mode mesure (`--ui-probe`) : fermeture automatique à cet instant.
+    probe_until: Option<Instant>,
     /// Sélection multiple (Ctrl+clic) : copier ou mettre à la Corbeille d'un coup.
     selected: std::collections::HashSet<PathBuf>,
     /// Dernier clip cliqué dans la sélection : départ d'un Maj+clic.
@@ -342,6 +370,11 @@ struct ClipApp {
     last_status: Instant,
     /// Fenêtre réduite depuis… ; les miniatures sont libérées après 30 s.
     minimized_since: Option<Instant>,
+    /// Allègement du working set prévu (démarrage, fenêtre quittée, lecteur fermé).
+    trim_due: Option<Instant>,
+    last_trim: Option<Instant>,
+    was_focused: bool,
+    had_media: bool,
     /// Zoom de l'interface retenu (Ctrl + / Ctrl − / Ctrl 0).
     ui_zoom: f32,
     /// Aperçu au survol de la carte vidéo sous le pointeur.
@@ -383,7 +416,13 @@ impl ClipApp {
             hotkey_failed: ipc::recorder_hotkey_failed(),
             last_status: Instant::now(),
             minimized_since: None,
+            // Une fois la galerie affichée et ses miniatures chargées.
+            trim_due: Some(Instant::now() + Duration::from_secs(5)),
+            last_trim: None,
+            was_focused: true,
+            had_media: false,
             inbox: ipc::UiInbox::new(),
+            probe_until: None,
             selected: Default::default(),
             select_anchor: None,
             focus: None,
@@ -857,7 +896,45 @@ fn nav_item(ui: &mut egui::Ui, label: &str, count: Option<usize>, selected: bool
     resp.clicked()
 }
 
+impl ClipApp {
+    /// Rend à Windows les pages que la fenêtre n'utilise plus : l'essentiel de
+    /// la mémoire privée vient du pilote OpenGL (initialisation, copies des
+    /// textures) et n'est relu qu'en partie ensuite. Fait 5 s après
+    /// l'ouverture, 2 s après avoir quitté la fenêtre ou fermé le lecteur ou
+    /// la visionneuse, au plus toutes les 30 s ; les pages encore utiles
+    /// reviennent aussitôt (faute de page douce, sans accès disque).
+    fn trim_when_idle(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let media = self.player.is_some() || self.image.is_some();
+        if (self.was_focused && !focused) || (self.had_media && !media) {
+            let soon = Instant::now() + Duration::from_secs(2);
+            let earliest = self.last_trim.map_or(soon, |t| t + TRIM_EVERY);
+            self.trim_due = Some(self.trim_due.unwrap_or(soon).min(soon).max(earliest));
+        }
+        self.was_focused = focused;
+        self.had_media = media;
+        if let Some(t) = self.trim_due {
+            let now = Instant::now();
+            if now >= t {
+                crate::sys::trim_working_set();
+                self.trim_due = None;
+                self.last_trim = Some(now);
+            } else {
+                ctx.request_repaint_after(t - now);
+            }
+        }
+    }
+}
+
 impl eframe::App for ClipApp {
+    /// Atlas des polices d'egui : sa largeur est la taille de texture maximale
+    /// du GPU (16 384 px, soit 2 Mo pour une bande de 32 px, et ~4 Mo de plus
+    /// côté pilote OpenGL). Plafonnée à `MAX_TEXTURE_SIDE`, la même bande tient
+    /// tous les glyphes de l'interface pour un quart de la mémoire.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        raw_input.max_texture_side = Some(raw_input.max_texture_side.map_or(MAX_TEXTURE_SIDE, |n| n.min(MAX_TEXTURE_SIDE)));
+    }
+
     /// Fenêtre fermée pendant la lecture : le volume choisi est gardé.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(p) = self.player.take() {
@@ -867,6 +944,17 @@ impl eframe::App for ClipApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Mode mesure : relevé de la mémoire dans le journal, puis fermeture.
+        if let Some(t) = self.probe_until {
+            if Instant::now() >= t {
+                let atlas = ctx.fonts(|f| f.font_image_size());
+                tracing::info!("mémoire de la fenêtre (atlas {atlas:?}) :
+{}", crate::sys::memory_breakdown());
+                self.probe_until = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         self.remember_zoom(&ctx);
         // Aide des raccourcis : F1 l'ouvre ou la ferme ; ouverte, elle garde
         // les touches (Échap ne ramène pas aussi à la bibliothèque).
@@ -924,6 +1012,7 @@ impl eframe::App for ClipApp {
             }
         }
         self.library.update_thumbs(&ctx);
+        self.trim_when_idle(&ctx);
         // Réduite plus de 30 s : les miniatures (jusqu'à ~22 Mo de textures)
         // sont rendues ; la galerie les recharge du cache disque au retour.
         if ctx.input(|i| i.viewport().minimized).unwrap_or(false) {

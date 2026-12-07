@@ -181,6 +181,31 @@ pub fn process_memory() -> (usize, usize) {
     if ok.as_bool() { (c.PrivateUsage, c.WorkingSetSize) } else { (0, 0) }
 }
 
+/// Projette un fichier en lecture seule pour toute la vie du processus
+/// (polices de Windows) : ses pages sont adossées au fichier et partagées
+/// avec les autres programmes qui l'utilisent, au lieu d'une copie privée
+/// sur le tas. `None` si le fichier est absent, vide ou illisible.
+pub fn map_file_static(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
+    let file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok().filter(|&n| n > 0)?;
+    // SAFETY: handle de fichier valide le temps de l'appel ; la vue reste
+    // valide après la fermeture des handles (le noyau garde la projection)
+    // et n'est jamais libérée, d'où la durée 'static. Lecture seule : aucune
+    // écriture ne peut passer par ce slice.
+    unsafe {
+        let map = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+        let view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(map);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view.Value as *const u8, len))
+    }
+}
+
 /// Retire du working set les pages qui ne servent plus (initialisation du
 /// pilote graphique, du MFT, tables de démarrage…). Les pages réellement
 /// utilisées reviennent aussitôt (faute de page douce, sans accès disque).
@@ -190,6 +215,70 @@ pub fn trim_working_set() {
     use windows::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: pseudo-handle du processus courant.
     let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+}
+
+/// Répartition de la mémoire privée engagée du processus (`--ui-probe`) :
+/// tas Windows (dont celui de Rust, le tas du processus) et autres zones
+/// privées, les plus grosses d'abord. Pour savoir où part la mémoire.
+pub fn memory_breakdown() -> String {
+    use windows::Win32::System::Memory::{
+        GetProcessHeap, GetProcessHeaps, HeapSummary, VirtualQuery, HEAP_SUMMARY, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+        MEM_PRIVATE,
+    };
+    let mut out = String::new();
+    // SAFETY: tampons locaux de taille annoncée ; VirtualQuery ne lit que les
+    // métadonnées des pages, jamais leur contenu.
+    unsafe {
+        let mut heaps = vec![windows::Win32::Foundation::HANDLE::default(); 64];
+        let n = GetProcessHeaps(&mut heaps) as usize;
+        heaps.truncate(n.min(64));
+        let main = GetProcessHeap().unwrap_or_default();
+        let mut heap_total = 0usize;
+        let mut heap_bases = Vec::new();
+        for h in &heaps {
+            let mut sum = HEAP_SUMMARY { cb: std::mem::size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+            if HeapSummary(*h, 0, &mut sum).as_bool() {
+                heap_total += sum.cbCommitted;
+                heap_bases.push(h.0 as usize);
+                if sum.cbCommitted > 256 * 1024 {
+                    out += &format!(
+                        "heap {:x}{}: committed {:.1} MB, allocated {:.1} MB\n",
+                        h.0 as usize,
+                        if *h == main { " (process/Rust)" } else { "" },
+                        sum.cbCommitted as f64 / 1048576.0,
+                        sum.cbAllocated as f64 / 1048576.0
+                    );
+                }
+            }
+        }
+        let mut by_base: std::collections::HashMap<usize, usize> = Default::default();
+        let mut addr = 0usize;
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        while VirtualQuery(Some(addr as *const _), &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+            if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE {
+                *by_base.entry(mbi.AllocationBase as usize).or_default() += mbi.RegionSize;
+            }
+            let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+        let total: usize = by_base.values().sum();
+        let mut v: Vec<_> = by_base.into_iter().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        out += &format!(
+            "private committed {:.1} MB, of which heaps {:.1} MB ({} heaps)\n",
+            total as f64 / 1048576.0,
+            heap_total as f64 / 1048576.0,
+            heaps.len()
+        );
+        for (base, size) in v.iter().take(25) {
+            let tag = if heap_bases.contains(base) { " heap" } else { "" };
+            out += &format!("  region {base:x}: {:.2} MB{tag}\n", *size as f64 / 1048576.0);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

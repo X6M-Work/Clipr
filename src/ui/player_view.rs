@@ -139,7 +139,7 @@ fn chapter_span(chapters: &[(f64, String)], pos: f64, duration: f64) -> Option<(
 }
 
 /// Image du clip au-dessus de la timeline, à l'aplomb du pointeur, avec l'instant.
-fn timeline_preview(ui: &egui::Ui, tex: &egui::TextureHandle, x: f32, top: f32, time: &str) {
+fn timeline_preview(ui: &egui::Ui, tex: egui::TextureId, x: f32, top: f32, time: &str) {
     let (w, h) = super::scrub::TIMELINE_SIZE;
     let size = egui::vec2(w as f32 * 0.8, h as f32 * 0.8);
     let bounds = ui.clip_rect();
@@ -148,7 +148,7 @@ fn timeline_preview(ui: &egui::Ui, tex: &egui::TextureHandle, x: f32, top: f32, 
     let img = egui::Rect::from_min_size(frame.min, size);
     let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("timeline-preview")));
     p.rect_filled(frame.expand(2.0), CornerRadius::same(7), Color32::from_rgb(8, 8, 10));
-    p.image(tex.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    p.image(tex, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     p.rect_stroke(frame.expand(2.0), CornerRadius::same(7), Stroke::new(1.0, BORDER), StrokeKind::Outside);
     p.text(
         egui::pos2(frame.center().x, img.bottom() + 11.0),
@@ -1643,7 +1643,7 @@ impl PlayerView {
             if let Some(h) = resp.hover_pos() {
                 let frac = ((h.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
                 let path = &self.path;
-                let preview = self.hover_preview.get_or_insert_with(|| super::scrub::HoverScrub::for_timeline(path.clone()));
+                let preview = self.hover_preview.get_or_insert_with(|| super::scrub::HoverScrub::for_timeline(path.clone(), ui.ctx()));
                 preview.poll(ui.ctx());
                 match preview.frame(path, frac) {
                     Some(tex) => timeline_preview(ui, tex, h.x, rect.top(), &fmt_time_precise(t_of(h.x))),

@@ -55,6 +55,12 @@ Measure CPU and memory of each running Clipr process (recorder and window separa
 powershell -ExecutionPolicy Bypass -File tools\mem.ps1 -Seconds 30
 ```
 
+Measure the library window's own memory (off-screen window on a test folder; config, log and thumbnail cache stay inside it, the breakdown is written to `<dir>\clipr.log`):
+
+```powershell
+.\target\release\clipr.exe --ui-probe $env:TEMP\clipr-probe 20
+```
+
 Compare the recorder's memory and CPU between an older build and the current one (temporary copies in `--save-test` mode, stopped before any clip is saved; the running Clipr is not touched, and the old build is skipped if the microphone is on in your config):
 
 ```powershell
@@ -165,7 +171,7 @@ clipr-audio: WASAPI loopback/process-loopback + mic  │                        
                               clipr-mux: pure-Rust faststart MP4 muxer → atomic rename
 ```
 
-- **Minimal footprint**: Recorder uses ~0.6–1.6% CPU and ~40–60 MB working set at 1080p60; UI runs in a separate process and uses 0 bytes when closed.
+- **Minimal footprint**: Recorder uses ~0.6–1.6% CPU and ~40–60 MB working set at 1080p60; UI runs in a separate process (about 13 MB in Task Manager on an idle gallery) and uses 0 bytes when closed.
 - **No external binaries**: No FFmpeg, no WebView/Electron, no `rc.exe` (`build.rs` emits the Windows `.res` icon, manifest, and version info directly).
 - **Safety discipline**: All `unsafe` Win32/COM interop is isolated inside `src/sys/` with documented safety invariants.
 

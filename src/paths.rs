@@ -367,11 +367,23 @@ pub fn clip_file_name(prefix: &str) -> String {
     )
 }
 
+/// Dossier des caches imposé (`--ui-probe` : tout dans le dossier d'essai,
+/// sans toucher au cache des vrais clips).
+static CACHE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_cache_root(dir: PathBuf) {
+    let _ = CACHE_ROOT.set(dir);
+}
+
 /// %LOCALAPPDATA%\Clipr\thumbs : cache des miniatures (recréé si effacé).
 pub fn thumb_cache_dir() -> PathBuf {
-    let base = known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let dir = base.join("Clipr").join("thumbs");
+    let dir = match CACHE_ROOT.get() {
+        Some(root) => root.join("thumbs"),
+        None => known_folder(&windows::Win32::UI::Shell::FOLDERID_LocalAppData)
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("Clipr")
+            .join("thumbs"),
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
