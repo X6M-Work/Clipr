@@ -453,6 +453,10 @@ fn mux_spool_inner(
         let raw_len = u32::from_le_bytes(hdr[18..22].try_into().unwrap());
         let payload_offset = pos + 22;
 
+        let next_pos = payload_offset.saturating_add(raw_len as u64);
+        if next_pos > file_len || raw_len > (256 << 20) {
+            break; // dernier enregistrement tronqué ou corrompu (arrêt brutal ou disque plein)
+        }
         let mp4_size = if track == TRACK_VIDEO {
             scratch.resize(raw_len as usize, 0);
             if reader.read_exact(&mut scratch).is_err() {
@@ -472,10 +476,7 @@ fn mux_spool_inner(
             }
             raw_len
         };
-        pos = payload_offset + raw_len as u64;
-        if pos > file_len {
-            break; // dernier enregistrement tronqué (arrêt brutal ou disque plein)
-        }
+        pos = next_pos;
 
         let entry = SpoolEntry { file_offset: payload_offset, raw_len, mp4_size, pts, duration, key };
         match track {
@@ -749,5 +750,32 @@ mod tests {
             before,
             peak as f64 / 1e6
         );
+    }
+
+    #[test]
+    fn corrupt_video_tail_does_not_oom() {
+        let dir = std::env::temp_dir().join(format!("clipr-spool-oom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut spool = SessionSpool::create(&dir).unwrap();
+        let mut key_nal = Vec::new();
+        key_nal.extend_from_slice(&[0, 0, 0, 1, 0x67, 100, 0, 40, 0xAB, 0, 0, 0, 1, 0x68, 0xCE, 0x3C]);
+        key_nal.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x80]);
+        spool.push_video(&Packet { data: key_nal.into(), pts: 0, duration: 166_667, key: true });
+        let sp = spool.finish().unwrap();
+        // Append a corrupt TRACK_VIDEO header claiming u32::MAX payload bytes with 0 bytes following.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&sp).unwrap();
+            let mut hdr = [0u8; 22];
+            hdr[0] = TRACK_VIDEO;
+            hdr[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+            f.write_all(&hdr).unwrap();
+        }
+        let dst = dir.join("out.mp4");
+        let vt = VideoTrack { width: 640, height: 360, skip: 0, codec: VideoCodec::H264 };
+        let st = mux_spool_to_mp4(&sp, &dst, &vt, None).unwrap();
+        assert_eq!(st.video_frames, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

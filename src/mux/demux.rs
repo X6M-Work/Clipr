@@ -37,21 +37,23 @@ pub struct AudioTrackPresence {
 
 /// Inspecte uniquement le `moov` d'un MP4 pour détecter les pistes séparées `Clipr Game` / `Clipr Micro`.
 pub fn probe_audio_tracks(path: &std::path::Path) -> AudioTrackPresence {
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return AudioTrackPresence::default();
     };
-    use std::io::Read;
-    // Les clips Clipr sont faststart : `moov` est dans les premiers Mo.
-    let mut head = vec![0u8; 2 * 1024 * 1024];
-    let n = f.read(&mut head).unwrap_or(0);
-    head.truncate(n);
-    probe_audio_tracks_bytes(&head)
+    let Ok(meta) = file.metadata() else {
+        return AudioTrackPresence::default();
+    };
+    let mut src = FileSource { file, total: meta.len(), buf: Vec::new() };
+    let Ok(moov) = src.find_moov() else {
+        return AudioTrackPresence::default();
+    };
+    probe_audio_tracks_in_moov(&moov, 8, moov.len())
 }
 
+#[cfg(test)]
 fn probe_audio_tracks_bytes(data: &[u8]) -> AudioTrackPresence {
     let r = Reader { b: data, total: data.len() as u64 };
     let mut p = 0usize;
-    let mut moov = None;
     while p + 8 <= data.len() {
         let Ok(mut size) = r.u32(p).map(|v| v as u64) else { break };
         let t: [u8; 4] = data[p + 4..p + 8].try_into().unwrap_or([0; 4]);
@@ -64,22 +66,23 @@ fn probe_audio_tracks_bytes(data: &[u8]) -> AudioTrackPresence {
         if size < hdr as u64 {
             break;
         }
+        let Some(next) = (p as u64).checked_add(size) else { break };
         if &t == b"moov" {
-            let end = (p as u64 + size) as usize;
-            if end <= data.len() {
-                moov = Some((p + hdr, end));
+            if next <= data.len() as u64 {
+                return probe_audio_tracks_in_moov(data, p + hdr, next as usize);
             }
             break;
         }
-        let next = p as u64 + size;
         if next >= data.len() as u64 {
             break;
         }
         p = next as usize;
     }
-    let Some((ms, me)) = moov else {
-        return AudioTrackPresence::default();
-    };
+    AudioTrackPresence::default()
+}
+
+fn probe_audio_tracks_in_moov(data: &[u8], ms: usize, me: usize) -> AudioTrackPresence {
+    let r = Reader { b: data, total: data.len() as u64 };
     let Ok(children) = r.children(ms, me) else {
         return AudioTrackPresence::default();
     };
@@ -90,7 +93,7 @@ fn probe_audio_tracks_bytes(data: &[u8]) -> AudioTrackPresence {
         }
         let Ok(Some((ds, de))) = r.child(s, e, b"mdia") else { continue };
         let Ok(Some((hs, he))) = r.child(ds, de, b"hdlr") else { continue };
-        if hs + 20 > he {
+        if hs + 24 > he {
             continue;
         }
         if &data[hs + 8..hs + 12] != b"soun" {
@@ -550,7 +553,9 @@ fn parse_trak(r: &Reader, s: usize, e: usize, movie_ts: u32) -> Result<TrackData
         let v1 = r.u8(es)? == 1;
         let n = r.u32(es + 4)?;
         let mut p = es + 8;
-        let mut empty = 0i64;
+        let mut empty = 0i128;
+        let mts = movie_ts.max(1) as i128;
+        let ts = timescale.max(1) as i128;
         for _ in 0..n {
             let (dur, mt) = if v1 {
                 (r.u64(p)? as i64, r.u64(p + 8)? as i64)
@@ -559,9 +564,10 @@ fn parse_trak(r: &Reader, s: usize, e: usize, movie_ts: u32) -> Result<TrackData
             };
             p += if v1 { 20 } else { 12 };
             if mt == -1 {
-                empty += dur;
+                empty += dur as i128;
             } else {
-                shift = empty * TICKS / movie_ts as i64 - mt * TICKS / timescale as i64;
+                shift = (empty * TICKS as i128 / mts - mt as i128 * TICKS as i128 / ts)
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 break;
             }
         }
@@ -711,8 +717,8 @@ fn parse_stsd(r: &Reader, st_s: usize, st_e: usize) -> Result<Codec> {
             let channels = r.u16(es + 16)?;
             let rate = r.u32(es + 24)? >> 16;
             let asc = match r.child(es + 28, ee, b"esds")? {
-                Some((ds, de)) => find_dsi(&r.b[ds + 4..de]).unwrap_or_default(),
-                None => Vec::new(),
+                Some((ds, de)) if de >= ds + 4 => find_dsi(&r.b[ds + 4..de]).unwrap_or_default(),
+                _ => Vec::new(),
             };
             Ok(Codec::Aac { rate, channels, asc })
         }
@@ -1026,5 +1032,117 @@ mod tests {
         assert_eq!(&d.audio[3].data[..], &[0x21, 3]);
         assert_eq!(&d.game[3].data[..], &[0x33, 3]);
         assert_eq!(&d.mic[3].data[..], &[0x42, 3]);
+    }
+
+    #[test]
+    fn probe_audio_tracks_handles_large_moov_and_short_hdlr() {
+        let video: Vec<Packet> = (0..10)
+            .map(|i| {
+                let mut d = Vec::new();
+                if i == 0 {
+                    d.extend_from_slice(&[0, 0, 0, 1, 0x67, 100, 0, 40, 0xAB, 0, 0, 0, 1, 0x68, 0xCE, 0x3C]);
+                }
+                d.extend_from_slice(&[0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, 3, 0x80]);
+                Packet { data: d.into(), pts: i * TICKS / 60, duration: TICKS / 60, key: i == 0 }
+            })
+            .collect();
+        let ad = 1024 * TICKS / 48_000;
+        let mk = |tag: u8| -> Vec<Packet> {
+            (0..5).map(|i| Packet { data: vec![tag, i as u8].into(), pts: i * ad, duration: ad, key: true }).collect()
+        };
+        let path = std::env::temp_dir().join(format!("clipr_bigmoov_{}.mp4", std::process::id()));
+        let at = AudioTrack { sample_rate: 48_000, channels: 2, asc: vec![0x11, 0x90], priming: 0, bitrate: 160_000 };
+        write_mp4(
+            &path,
+            &Snapshot { video, audio: mk(0x21), game: mk(0x33), mic: mk(0x42), pins: Vec::new() },
+            &VideoTrack { width: 640, height: 360, skip: 0, codec: VideoCodec::H264 },
+            Some(&at),
+        )
+        .unwrap();
+        let orig = std::fs::read(&path).unwrap();
+        let ftyp_len = u32::from_be_bytes(orig[0..4].try_into().unwrap()) as usize;
+        let pad_len: usize = 2_500_000;
+        let mut padded = Vec::with_capacity(orig.len() + pad_len);
+        padded.extend_from_slice(&orig[..ftyp_len]);
+        padded.extend_from_slice(&(pad_len as u32).to_be_bytes());
+        padded.extend_from_slice(b"free");
+        padded.resize(ftyp_len + pad_len, 0);
+        padded.extend_from_slice(&orig[ftyp_len..]);
+        let path2 = std::env::temp_dir().join(format!("clipr_bigmoov_pad_{}.mp4", std::process::id()));
+        std::fs::write(&path2, &padded).unwrap();
+        let got = probe_audio_tracks(&path2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
+        assert!(got.has_game_track && got.has_mic_track);
+
+        // Short 20-byte hdlr box must not panic.
+        let mk_box = |fourcc: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(fourcc);
+            v.extend_from_slice(body);
+            v
+        };
+        let mut hdlr_body = vec![0u8; 20];
+        hdlr_body[8..12].copy_from_slice(b"soun");
+        let moov = mk_box(b"moov", &mk_box(b"trak", &mk_box(b"mdia", &mk_box(b"hdlr", &hdlr_body))));
+        assert_eq!(probe_audio_tracks_bytes(&moov), AudioTrackPresence::default());
+    }
+
+    #[test]
+    fn demux_survives_short_esds_and_zero_movie_timescale() {
+        let mk_box = |fourcc: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(fourcc);
+            v.extend_from_slice(body);
+            v
+        };
+        // Short esds box (< 4 bytes body) must not panic.
+        let mut mp4a_body = vec![0u8; 28];
+        mp4a_body.extend_from_slice(&mk_box(b"esds", &[]));
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[7] = 1;
+        stsd_body.extend_from_slice(&mk_box(b"mp4a", &mp4a_body));
+        let mut hdlr_body = vec![0u8; 25];
+        hdlr_body[8..12].copy_from_slice(b"soun");
+        let mut mdhd_body = vec![0u8; 24];
+        mdhd_body[12..16].copy_from_slice(&48_000u32.to_be_bytes());
+        let mut mdia_body = mk_box(b"mdhd", &mdhd_body);
+        mdia_body.extend_from_slice(&mk_box(b"hdlr", &hdlr_body));
+        mdia_body.extend_from_slice(&mk_box(b"minf", &mk_box(b"stbl", &mk_box(b"stsd", &stsd_body))));
+        let mut mvhd_body = vec![0u8; 24];
+        mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut moov_body = mk_box(b"mvhd", &mvhd_body);
+        moov_body.extend_from_slice(&mk_box(b"trak", &mk_box(b"mdia", &mdia_body)));
+        assert!(demux_bytes(&mk_box(b"moov", &moov_body)).is_err());
+
+        // mvhd timescale == 0 with elst must not divide by zero.
+        let video: Vec<Packet> = (0..10)
+            .map(|i| {
+                let mut d = Vec::new();
+                if i == 0 {
+                    d.extend_from_slice(&[0, 0, 0, 1, 0x67, 100, 0, 40, 0xAB, 0, 0, 0, 1, 0x68, 0xCE, 0x3C]);
+                }
+                d.extend_from_slice(&[0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }, 3, 0x80]);
+                Packet { data: d.into(), pts: 3 * TICKS + i * TICKS / 60, duration: TICKS / 60, key: i == 0 }
+            })
+            .collect();
+        let ad = 1024 * TICKS / 48_000;
+        let audio: Vec<Packet> = (0..10)
+            .map(|i| Packet { data: vec![0x21, i as u8].into(), pts: 3 * TICKS + 2 * ad + i * ad, duration: ad, key: true })
+            .collect();
+        let path = std::env::temp_dir().join(format!("clipr_mvhd0_{}.mp4", std::process::id()));
+        let at = AudioTrack { sample_rate: 48_000, channels: 2, asc: vec![0x11, 0x90], priming: 0, bitrate: 160_000 };
+        write_mp4(
+            &path,
+            &Snapshot { video, audio, ..Default::default() },
+            &VideoTrack { width: 640, height: 360, skip: 0, codec: VideoCodec::H264 },
+            Some(&at),
+        )
+        .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mvhd_pos = bytes.windows(4).position(|w| w == b"mvhd").unwrap();
+        bytes[mvhd_pos + 16..mvhd_pos + 20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(demux_bytes(&bytes).is_ok());
     }
 }

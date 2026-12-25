@@ -89,12 +89,22 @@ fn plan(dir: &Path, limit: u64, max_age: Option<std::time::Duration>, now: Syste
     if !over && !files.iter().any(too_old) {
         return Vec::new();
     }
-    let (mut old, rest): (Vec<Entry>, Vec<Entry>) =
-        files.into_iter().filter(|e| !crate::favorites::is_favorite(&e.path)).partition(too_old);
+    let mut fav_bytes = 0u64;
+    let (mut old, rest): (Vec<Entry>, Vec<Entry>) = files
+        .into_iter()
+        .filter(|e| {
+            if crate::favorites::is_favorite(&e.path) {
+                fav_bytes = fav_bytes.saturating_add(e.size);
+                false
+            } else {
+                true
+            }
+        })
+        .partition(too_old);
     old.sort_by_key(|e| e.modified);
     let mut out: Vec<PathBuf> = old.into_iter().map(|e| e.path).collect();
     if limit > 0 {
-        out.extend(select(rest, limit, keep));
+        out.extend(select(rest, limit.saturating_sub(fav_bytes), keep));
     }
     out
 }
@@ -201,6 +211,22 @@ mod tests {
         assert_eq!(remove_stale_parts(&dir), 2);
         assert!(!old.exists() && !old_gif.exists(), "partiels anciens, aussi dans un dossier de jeu");
         assert!(fresh.exists() && clip.exists() && spool.exists(), "récents, clips et spool de session gardés");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_counts_favorite_bytes_toward_limit() {
+        let dir = std::env::temp_dir().join(format!("clipr-retfav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fav = dir.join("Clipr_2026-01-01_00-00-01.mp4");
+        let old = dir.join("Clipr_2026-01-01_00-00-02.mp4");
+        let keep = dir.join("Clipr_2026-01-01_00-00-03.mp4");
+        std::fs::write(&fav, vec![0u8; 100]).unwrap();
+        std::fs::write(&old, vec![0u8; 50]).unwrap();
+        std::fs::write(&keep, vec![0u8; 100]).unwrap();
+        crate::favorites::set_favorite(&fav, true).unwrap();
+        assert_eq!(plan(&dir, 150, None, SystemTime::now(), &keep), vec![old]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

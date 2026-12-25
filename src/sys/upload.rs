@@ -302,11 +302,11 @@ fn extract_url_from_response(body: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     for key in ["\"url\"", "\"link\""] {
-        if let Some(pos) = trimmed.find(key) {
-            let rest = &trimmed[pos + key.len()..];
-            if let Some(colon) = rest.find(':') {
-                let after = rest[colon + 1..].trim_start();
-                if let Some(quoted) = after.strip_prefix('"') {
+        let mut rest = trimmed;
+        while let Some(pos) = rest.find(key) {
+            let after_key = &rest[pos + key.len()..];
+            if let Some(after_colon) = after_key.trim_start().strip_prefix(':') {
+                if let Some(quoted) = after_colon.trim_start().strip_prefix('"') {
                     if let Some(end) = quoted.find('"') {
                         let candidate = quoted[..end].replace("\\/", "/");
                         if candidate.starts_with("https://") || candidate.starts_with("http://") {
@@ -315,6 +315,7 @@ fn extract_url_from_response(body: &str) -> Option<String> {
                     }
                 }
             }
+            rest = after_key;
         }
     }
     None
@@ -336,7 +337,8 @@ fn parse_url(url: &str) -> Result<ParsedUrl> {
     } else {
         bail!("URL must start with http:// or https://");
     };
-    let (authority, path) = match rest.find('/') {
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'?' => (&rest[..i], format!("/{}", &rest[i..])),
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
     };
@@ -559,57 +561,64 @@ pub fn youtube_sign_in(client_id: &str, client_secret: &str, cancel: &AtomicBool
     super::shell::open_url(&auth_url);
 
     let deadline = Instant::now() + Duration::from_secs(180);
-    let mut stream = loop {
+    let code = loop {
         if cancel.load(Ordering::Relaxed) {
             bail!("YouTube sign-in cancelled");
         }
         if Instant::now() >= deadline {
             bail!("YouTube sign-in timed out (3 min)");
         }
-        match listener.accept() {
-            Ok((s, _)) => break s,
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(100));
+                continue;
             }
             Err(e) => return Err(e).context("accepting OAuth callback"),
+        };
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 8192];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            continue; // préconnexion vide du navigateur
         }
+        let req_str = String::from_utf8_lossy(&buf[..n]);
+        let target = req_str.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+        if !target.contains("code=") && !target.contains("error=") {
+            // Requête annexe (ex. /favicon.ico) : répondre 404 et continuer d'attendre le vrai callback.
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.flush();
+            continue;
+        }
+        let cb = parse_oauth_callback(&req_str);
+
+        let (ok_html, code) = match cb {
+            Ok((c, st)) if st == state => (
+                "<h2>Signed in to YouTube!</h2><p>You can close this tab and return to Clipr.</p>".to_string(),
+                Ok(c),
+            ),
+            Ok(_) => (
+                "<h2>Sign-in failed</h2><p>OAuth state mismatch. Please try again in Clipr.</p>".to_string(),
+                Err(anyhow::anyhow!("OAuth state mismatch")),
+            ),
+            Err(e) => (format!("<h2>Sign-in failed</h2><p>{e}</p>"), Err(e)),
+        };
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>Clipr — YouTube</title>\
+             <style>body{{font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}}</style>\
+             </head><body><div>{ok_html}</div></body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        drop(stream);
+        break code?;
     };
-
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let cb = parse_oauth_callback(&req_str);
-
-    let (ok_html, code) = match cb {
-        Ok((c, st)) if st == state => (
-            "<h2>Signed in to YouTube!</h2><p>You can close this tab and return to Clipr.</p>".to_string(),
-            Ok(c),
-        ),
-        Ok(_) => (
-            "<h2>Sign-in failed</h2><p>OAuth state mismatch. Please try again in Clipr.</p>".to_string(),
-            Err(anyhow::anyhow!("OAuth state mismatch")),
-        ),
-        Err(e) => (
-            format!("<h2>Sign-in failed</h2><p>{e}</p>"),
-            Err(e),
-        ),
-    };
-    let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Clipr — YouTube</title>\
-         <style>body{{font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}}</style>\
-         </head><body><div>{ok_html}</div></body></html>"
-    );
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-        html.len()
-    );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
-    drop(stream);
-
-    let code = code?;
     let form = format!(
         "code={}&client_id={}&client_secret={}&redirect_uri={}&grant_type=authorization_code",
         percent_encode(&code),
@@ -974,7 +983,7 @@ fn youtube_description(chapters: &[(f64, String)]) -> String {
     for (t, name) in chapters {
         let t = t.max(0.0).floor();
         match list.last() {
-            None if t > 0.0 => {
+            None if t >= 10.0 => {
                 list.push((0.0, "Start"));
                 list.push((t, name));
             }
@@ -1209,5 +1218,23 @@ mod tests {
         clear_cached_links(&p);
         assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before_clear);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_url_extract_url_and_youtube_chapters_edge_cases() {
+        let p = parse_url("http://127.0.0.1:8080?key=1").unwrap();
+        assert_eq!((p.host.as_str(), p.port, p.path.as_str()), ("127.0.0.1", 8080, "/?key=1"));
+        let p2 = parse_url("https://example.com?next=https://other.com/x").unwrap();
+        assert_eq!((p2.host.as_str(), p2.port, p2.path.as_str()), ("example.com", 443, "/?next=https://other.com/x"));
+
+        let body = r#"{"url":null,"attachments":[{"url":"https://cdn.discordapp.com/attachments/1/2/clip.mp4"}]}"#;
+        assert_eq!(
+            extract_url_from_response(body).as_deref(),
+            Some("https://cdn.discordapp.com/attachments/1/2/clip.mp4")
+        );
+
+        let desc = youtube_description(&[(5.0, "Clip 1".into()), (30.0, "Clip 2".into()), (60.0, "Clip 3".into())]);
+        assert!(desc.contains("0:00 Clip 1\n0:30 Clip 2\n1:00 Clip 3"), "{desc}");
+        assert!(!desc.contains("0:05"));
     }
 }

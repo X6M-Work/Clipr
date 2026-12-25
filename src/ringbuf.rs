@@ -75,10 +75,26 @@ impl Snapshot {
         }
     }
 
+    /// Matérialise les paquets disque/spool en RAM si nécessaire (rare :
+    /// uniquement quand un post-roll enjambe un changement de mode de stockage).
+    fn materialize_into_ram(&mut self) {
+        if self.pins.is_empty() {
+            return;
+        }
+        for q in [&mut self.video, &mut self.audio, &mut self.game, &mut self.mic] {
+            for p in q.iter_mut() {
+                if let Ok(bytes) = crate::diskring::read(p, &self.pins) {
+                    p.data = std::sync::Arc::from(bytes);
+                }
+            }
+        }
+        self.pins.clear();
+    }
+
     /// Prolonge ce snapshot avec les paquets plus récents d'un snapshot pris
     /// plus tard (post-roll) : le début reste celui d'origine même si le ring
     /// a avancé entre-temps. Les segments disque des deux restent épinglés.
-    pub fn extend_with(&mut self, later: Snapshot) {
+    pub fn extend_with(&mut self, mut later: Snapshot) {
         fn append(dst: &mut Vec<Packet>, src: Vec<Packet>) {
             let after = dst.last().map_or(i64::MIN, |p| p.pts);
             dst.extend(src.into_iter().filter(|p| p.pts > after));
@@ -86,6 +102,10 @@ impl Snapshot {
         if self.video.is_empty() {
             *self = later;
             return;
+        }
+        if self.pins.is_empty() != later.pins.is_empty() {
+            self.materialize_into_ram();
+            later.materialize_into_ram();
         }
         append(&mut self.video, later.video);
         append(&mut self.audio, later.audio);
@@ -529,5 +549,26 @@ mod tests {
         let v0 = snap.video[0].pts;
         assert!(snap.audio[0].pts + snap.audio[0].duration > v0);
         assert!(snap.audio[0].pts <= v0);
+    }
+
+    #[test]
+    fn extend_with_handles_mixed_ram_and_disk_snapshots() {
+        let dir = std::env::temp_dir().join(format!("clipr-mixsnap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ram_ring = Ring::new(10 * S, usize::MAX);
+        ram_ring.push_video(Packet { data: vec![0xAA; 24].into(), pts: 0, duration: S / 60, key: true });
+        let mut snap = ram_ring.snapshot();
+
+        let mut disk_ring = Ring::new(10 * S, usize::MAX);
+        disk_ring.set_disk(Some(&dir)).unwrap();
+        disk_ring.push_video(Packet { data: vec![0xBB; 24].into(), pts: S, duration: S / 60, key: true });
+        let later = disk_ring.snapshot();
+
+        snap.extend_with(later);
+        assert_eq!(&snap.bytes(&snap.video[0]).unwrap()[..], &[0xAA; 24]);
+        assert_eq!(&snap.bytes(&snap.video[1]).unwrap()[..], &[0xBB; 24]);
+        drop(snap);
+        disk_ring.set_disk(None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

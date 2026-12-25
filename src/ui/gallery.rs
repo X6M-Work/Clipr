@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn skipped_row_matches_drawn_row() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let (card_h, gap) = (180.0, 14.0);
             let y0 = ui.cursor().min.y;
             ui.horizontal(|ui| {
@@ -1287,6 +1287,7 @@ mod tests {
             let drawn = ui.cursor().min.y - y0;
             assert_eq!(drawn, skipped_row_height(ui, card_h, gap));
         });
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -89,7 +89,7 @@ impl DiskStore {
             done += n;
         }
         let loc = locator_packet(seg.id, self.write_off, p);
-        seg.last_end.fetch_max(p.pts + p.duration, Ordering::Relaxed);
+        seg.last_end.fetch_max(p.pts.saturating_add(p.duration.max(1)), Ordering::Relaxed);
         self.write_off += p.data.len() as u64;
         Ok(loc)
     }
@@ -220,6 +220,21 @@ mod tests {
         assert_eq!(stored_len(&lb), 300);
         d.reset();
         assert_eq!(files(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_zero_duration_packet_at_oldest_pts() {
+        let dir = std::env::temp_dir().join(format!("clipr-dzero-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut d = DiskStore::new(&dir).unwrap();
+        let p0 = Packet { data: Arc::from(vec![7u8; 64]), pts: 0, duration: 0, key: true };
+        let l0 = d.store(&p0).unwrap();
+        let p1 = pkt(SEGMENT_SPAN + 1, 64, false);
+        let _ = d.store(&p1).unwrap();
+        d.prune(0);
+        assert_eq!(&read(&l0, &d.pins()).unwrap()[..], &[7u8; 64]);
+        d.reset();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

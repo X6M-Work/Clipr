@@ -129,9 +129,14 @@ fn composite(canvas: &mut [u8], cw: u32, ch: u32, src: &[u8], (x, y, sw, sh): (u
 
 /// Efface un rectangle du canevas (méthode d'effacement 2 : fond transparent).
 fn clear_rect(canvas: &mut [u8], cw: u32, ch: u32, (x, y, w, h): (u32, u32, u32, u32)) {
-    for cy in y..(y + h).min(ch) {
-        let a = ((cy * cw + x.min(cw)) * 4) as usize;
-        let b = ((cy * cw + (x + w).min(cw)) * 4) as usize;
+    if x >= cw || y >= ch || w == 0 || h == 0 {
+        return;
+    }
+    let x1 = x.saturating_add(w).min(cw);
+    let y1 = y.saturating_add(h).min(ch);
+    for cy in y..y1 {
+        let a = ((cy * cw + x) * 4) as usize;
+        let b = ((cy * cw + x1) * 4) as usize;
         canvas[a..b].fill(0);
     }
 }
@@ -148,7 +153,13 @@ fn play(path: &Path, (cw, ch): (u32, u32), tx: &SyncSender<Frame>, stop: &Atomic
         stream.InitializeFromMemory(&data)?;
         let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let count = decoder.GetFrameCount()?;
+        if count == 0 {
+            return Ok(());
+        }
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let mut canvas = vec![0u8; (cw * ch * 4) as usize];
             for i in 0..count {
                 if stop.load(Ordering::Relaxed) {
@@ -284,5 +295,14 @@ mod tests {
         assert!(frames.iter().all(|f| f.rgba.len() == 8 * 4 * 4 && f.delay == std::time::Duration::from_millis(40)));
         let red = |f: &super::Frame| f.rgba[0] > 200 && f.rgba[1] < 60;
         assert!(red(&frames[0]) && !red(&frames[1]) && red(&frames[2]));
+    }
+
+    #[test]
+    fn clear_rect_ignores_out_of_bounds_and_u32_overflow() {
+        let mut canvas = vec![42u8; 2 * 2 * 4];
+        super::clear_rect(&mut canvas, 2, 2, (u32::MAX, 0, 1, 1));
+        super::clear_rect(&mut canvas, 2, 2, (1, 0, u32::MAX, 1));
+        assert_eq!(&canvas[..4], &[42; 4]);
+        assert_eq!(&canvas[4..8], &[0; 4]);
     }
 }

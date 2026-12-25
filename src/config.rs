@@ -515,9 +515,13 @@ impl Config {
     }
 }
 
-/// Compare deux raccourcis sans tenir compte de la casse ni des espaces
-/// (« alt + f10 » = « Alt+F10 »).
-fn same_hotkey(a: &str, b: &str) -> bool {
+/// Compare deux raccourcis : d'abord via le `HotKey` parsé (détecte
+/// `Ctrl+Shift+S` == `Ctrl+Shift+KeyS`, `Ctrl+Alt+F10` == `Alt+Ctrl+F10`, etc.),
+/// avec repli textuel sans casse ni espaces.
+pub(crate) fn same_hotkey(a: &str, b: &str) -> bool {
+    if let (Ok(ha), Ok(hb)) = (a.parse::<global_hotkey::hotkey::HotKey>(), b.parse::<global_hotkey::hotkey::HotKey>()) {
+        return ha == hb;
+    }
     let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
     norm(a) == norm(b)
 }
@@ -660,5 +664,10 @@ mod tests {
         assert!(c.pause_hotkey.is_empty(), "pause sur le raccourci de clip : désactivé");
         let c = Config { pause_hotkey: "Ctrl+Alt+P".into(), ..Config::default() }.sanitized();
         assert_eq!(c.pause_hotkey, "Ctrl+Alt+P");
+        // Combinaisons équivalentes (ordre des modificateurs, KeyS vs S).
+        let c = Config { hotkey: "Ctrl+Shift+S".into(), screenshot_hotkey: "Ctrl+Shift+KeyS".into(), ..Config::default() }.sanitized();
+        assert!(c.screenshot_hotkey.is_empty());
+        let c = Config { hotkey: "Ctrl+Alt+F10".into(), screenshot_hotkey: "Alt+Ctrl+F10".into(), ..Config::default() }.sanitized();
+        assert!(c.screenshot_hotkey.is_empty());
     }
 }

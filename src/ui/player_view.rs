@@ -863,12 +863,11 @@ impl PlayerView {
                             .monospace()
                             .color(Color32::WHITE),
                     );
-                    let speed_label = format!("{:.2}×", self.speed).trim_end_matches('0').trim_end_matches('.').to_string()
-                        + if (self.speed - self.speed.round()).abs() < 0.01 { "×" } else { "" };
                     let speed_display = if (self.speed - 1.0).abs() < 0.01 {
                         "1×".to_string()
                     } else {
-                        speed_label
+                        let s = format!("{:.2}", self.speed);
+                        format!("{}×", s.trim_end_matches('0').trim_end_matches('.'))
                     };
                     egui::ComboBox::from_id_salt("playback_speed")
                         .selected_text(speed_display)
@@ -1006,10 +1005,10 @@ impl PlayerView {
                     let kept_s: f64 = segs.iter().map(|&(s, e)| (e - s).max(0.0)).sum();
                     ui.horizontal(|ui| {
                         if ui.button("[  Set start").on_hover_text("Key I").clicked() {
-                            self.trim = Some((pos.min(b - 0.1), b));
+                            self.update_trim(pos.min((b - 0.1).max(0.0)).max(0.0), b);
                         }
                         if ui.button("Set end  ]").on_hover_text("Key O").clicked() {
-                            self.trim = Some((a, pos.max(a + 0.1)));
+                            self.update_trim(a, pos.max(a + 0.1).min(duration));
                         }
                         if ui.button("✂ Cut middle").on_hover_text("Insert a cut around the playhead (Key X)").clicked() {
                             self.add_middle_cut(pos, duration);
@@ -1387,7 +1386,11 @@ impl PlayerView {
             }
             if i || o {
                 let (a, b) = self.trim.unwrap_or((0.0, duration));
-                self.trim = Some(if i { (pos.min(b - 0.1), b) } else { (a, pos.max(a + 0.1)) });
+                if i {
+                    self.update_trim(pos.min((b - 0.1).max(0.0)).max(0.0), b);
+                } else {
+                    self.update_trim(a, pos.max(a + 0.1).min(duration.max(a)));
+                }
             }
             if x {
                 self.add_middle_cut(pos, duration);
@@ -1614,22 +1617,24 @@ impl PlayerView {
             match self.drag {
                 Some(Drag::In) => {
                     if let Some((_, b)) = self.trim {
-                        self.trim = Some((t.min(b - 0.1), b));
+                        self.update_trim(t.min((b - 0.1).max(0.0)).max(0.0), b);
                     }
                 }
                 Some(Drag::Out) => {
                     if let Some((a, _)) = self.trim {
-                        self.trim = Some((a, t.max(a + 0.1)));
+                        self.update_trim(a, t.max(a + 0.1).min(duration.max(a)));
                     }
                 }
                 Some(Drag::CutIn(i)) => {
                     if let (Some((a, _)), Some(c)) = (self.trim, self.cuts.get_mut(i)) {
-                        c.0 = t.clamp(a, c.1 - 0.1);
+                        let hi = (c.1 - 0.1).max(a);
+                        c.0 = t.clamp(a, hi);
                     }
                 }
                 Some(Drag::CutOut(i)) => {
                     if let (Some((_, b)), Some(c)) = (self.trim, self.cuts.get_mut(i)) {
-                        c.1 = t.clamp(c.0 + 0.1, b);
+                        let lo = (c.0 + 0.1).min(b);
+                        c.1 = t.clamp(lo, b);
                     }
                 }
                 _ => {}
@@ -1653,6 +1658,19 @@ impl PlayerView {
                 }
             }
         }
+    }
+
+    /// Met à jour les bornes de découpe et recale/supprime les coupes centrales
+    /// qui ne tiennent plus à l'intérieur (empêche tout panic `f64::clamp`).
+    fn update_trim(&mut self, a: f64, b: f64) {
+        let a = a.max(0.0);
+        let b = b.max(a);
+        self.trim = Some((a, b));
+        for c in &mut self.cuts {
+            c.0 = c.0.clamp(a, b);
+            c.1 = c.1.clamp(c.0, b);
+        }
+        self.cuts.retain(|&(c0, c1)| c1 - c0 >= 0.1);
     }
 
     fn rename_modal(&mut self, ctx: &egui::Context, toasts: &mut Toasts) -> Option<Action> {

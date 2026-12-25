@@ -159,11 +159,19 @@ impl SettingsView {
                 self.yt_auth = None;
                 match res {
                     Ok(refresh_token) => {
-                        self.draft.youtube_refresh_token = refresh_token;
-                        if let Err(e) = self.draft.save(&Config::path(app_dir)) {
+                        // Persiste uniquement les champs YouTube sur `saved` sans écraser ni
+                        // valider silencieusement d'autres modifications en attente dans `draft`.
+                        self.draft.youtube_refresh_token = refresh_token.clone();
+                        let mut to_save = self.saved.clone();
+                        to_save.youtube_client_id = self.draft.youtube_client_id.clone();
+                        to_save.youtube_client_secret = self.draft.youtube_client_secret.clone();
+                        to_save.youtube_refresh_token = refresh_token;
+                        to_save.youtube_privacy = self.draft.youtube_privacy.clone();
+                        to_save.upload_provider = self.draft.upload_provider;
+                        if let Err(e) = to_save.save(&Config::path(app_dir)) {
                             toasts.err(format!("Signed in, but failed to save config: {e:#}"));
                         } else {
-                            self.saved = self.draft.clone();
+                            self.saved = to_save;
                             self.disk_mtime = std::fs::metadata(Config::path(app_dir)).and_then(|m| m.modified()).ok();
                             saved = true;
                             toasts.ok("Signed in to YouTube!");
@@ -680,7 +688,10 @@ impl SettingsView {
                         &self.draft.short_clip_hotkey,
                         &self.draft.pause_hotkey,
                     ];
-                    let taken = all.iter().enumerate().any(|(i, k)| i != which as usize && **k == h);
+                    let taken = all
+                        .iter()
+                        .enumerate()
+                        .any(|(i, k)| i != which as usize && !k.is_empty() && crate::config::same_hotkey(k, &h));
                     match h.parse::<global_hotkey::hotkey::HotKey>() {
                         Ok(_) if taken => toasts.err(format!("{h} is already used by another Clipr hotkey")),
                         Ok(_) if which == 0 => self.draft.hotkey = h,

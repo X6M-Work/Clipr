@@ -349,7 +349,7 @@ impl Recorder {
                 } else {
                     changed = true;
                 }
-            } else if self.cfg.game_window_capture {
+            } else if self.cfg.game_window_capture && !self.is_session_recording() {
                 let desired = self.desired_target();
                 if desired != self.active_target {
                     if let Err(e) = self.start_with_target(desired) {
@@ -381,17 +381,19 @@ impl Recorder {
                 }
                 self.last_game_seen = None;
                 self.target_pid.store(0, Ordering::Relaxed);
-                // Session automatique : un Alt-Tab ne la coupe pas, seule la
-                // fin du processus du jeu l'arrête.
-                let auto_session_alive = self.is_session_recording()
-                    && self.auto_session_pid.is_some_and(crate::sys::process_alive);
-                if self.cfg.auto_record_games && !auto_session_alive {
+                // Session en cours (manuelle ou automatique) : un Alt-Tab ne la
+                // coupe jamais ; seule la fin du processus arrête une auto-session.
+                let session_alive = self.is_session_recording();
+                if self.cfg.auto_record_games && !session_alive {
                     if self.video.is_some() || !self.waiting_for_game {
                         self.stop();
                         self.waiting_for_game = true;
                         changed = true;
                     }
-                } else if self.cfg.game_window_capture && matches!(self.active_target, CaptureTarget::Window(_)) {
+                } else if !session_alive
+                    && self.cfg.game_window_capture
+                    && matches!(self.active_target, CaptureTarget::Window(_))
+                {
                     let monitor = CaptureTarget::Monitor(self.cfg.monitor.clone());
                     if let Err(e) = self.start_with_target(monitor) {
                         tracing::error!("retour sur capture écran impossible : {e:#}");
@@ -577,6 +579,7 @@ impl Recorder {
     fn stop_session_recording(&mut self) -> Result<()> {
         let spool = self.session.lock().ok().and_then(|mut s| s.take());
         self.session_started_at = None;
+        self.auto_session_pid = None;
         let session_game = self.session_game.take();
         self.sync_ring_off();
         let Some(spool) = spool else {

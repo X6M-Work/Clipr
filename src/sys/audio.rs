@@ -134,8 +134,11 @@ struct Slot {
     kind: SourceKind,
     source: Option<AudioSource>,
     retry_at: Instant,
-    /// PID actuellement ouvert en process loopback (0 = loopback système complet).
+    /// PID ciblé pour le process loopback (0 = loopback système complet).
     active_pid: u32,
+    /// Vrai uniquement si la source ouverte est réellement un Process Loopback
+    /// (faux en cas de repli sur le loopback système complet).
+    is_process_loopback: bool,
 }
 
 fn run<S: FnMut(Packet, AudioTrackKind)>(
@@ -159,7 +162,7 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
     ]
     .into_iter()
     .filter(|(on, _)| *on)
-    .map(|(_, kind)| Slot { kind, source: None, retry_at: Instant::now(), active_pid: 0 })
+    .map(|(_, kind)| Slot { kind, source: None, retry_at: Instant::now(), active_pid: 0, is_process_loopback: false })
     .collect();
 
     let ptt_vk = super::ptt::parse_vk(&cfg.mic_ptt_key);
@@ -299,17 +302,20 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                         match AudioSource::open_process_loopback(desired_pid) {
                             Ok(s) => {
                                 slot.active_pid = desired_pid;
+                                slot.is_process_loopback = true;
                                 Ok(s)
                             }
                             Err(e) => {
                                 tracing::warn!(pid = desired_pid, "process loopback indisponible ({e:#}), repli sur loopback système");
                                 slot.active_pid = desired_pid;
+                                slot.is_process_loopback = false;
                                 AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device)
                             }
                         }
                     }
                     SourceKind::SystemLoopback => {
                         slot.active_pid = 0;
+                        slot.is_process_loopback = false;
                         AudioSource::open(SourceKind::SystemLoopback, &cfg.output_device).or_else(|e| {
                             tracing::warn!("loopback de la sortie refusé ({e:#}), repli sur le son de toutes les applications");
                             let mut s = AudioSource::open_all_apps_loopback()?;
@@ -361,8 +367,12 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
         }
 
         // Multi-app Process Loopback : capture des apps additionnelles (ex. Discord)
-        // en parallèle du jeu actif lorsque `game_audio_only` est activé.
-        if cfg.system && cfg.game_audio_only && !cfg.extra_audio_apps.is_empty() {
+        // uniquement quand la source principale tourne réellement en Process Loopback
+        // (sinon le loopback système capture déjà toutes les apps et doublerait le son).
+        let main_is_process_loopback = slots
+            .iter()
+            .any(|s| s.kind == SourceKind::SystemLoopback && s.source.is_some() && s.is_process_loopback);
+        if cfg.system && cfg.game_audio_only && !cfg.extra_audio_apps.is_empty() && main_is_process_loopback {
             if now_inst >= next_extra_scan {
                 let mut want_pids = super::game::find_pids_by_exe_names(&cfg.extra_audio_apps);
                 if desired_pid != 0 {
@@ -395,6 +405,9 @@ fn run<S: FnMut(Packet, AudioTrackKind)>(
                     }
                 }
             });
+        } else if !extra_sources.is_empty() {
+            extra_sources.clear();
+            next_extra_scan = now_inst;
         }
 
         let upto = ticks_to_index(now_100ns()) - LATENCY_FRAMES;
