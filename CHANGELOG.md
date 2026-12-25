@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 ### Fixed
 - **Clips had no system sound on some headsets**: when Windows refuses to record an output device (seen on a JBL Quantum headset in virtual 7.1 mode, error `0x887C001E`, even in the device's own format), Clipr kept retrying every 2 s and saved clips with a silent track. It now falls back to recording the sound of every app except Clipr itself, whatever the output device, and tries the device again when the default output changes.
+- **Separate Game / Mic tracks on long sessions**: `probe_audio_tracks` now reads the full `moov` box instead of stopping at the first 2 MiB, so separate audio tracks remain available in the editor on sessions longer than ~25 minutes and on non-faststart MP4s.
+- **MP4 demuxer hardening**: fixed out-of-bounds panics on malformed `hdlr` (< 24 bytes) and `esds` (< 4 bytes) boxes, and divide-by-zero / `i64` overflow when `mvhd.timescale == 0` or on large `elst` v1 entries.
+- **Full session recording stability**: Alt-Tabbing with *Game window capture* or *Auto-record only when a game is running* no longer cuts an active full session short; `auto_session_pid` is cleared on stop; corrupt/truncated spool tails are bounds-checked before allocating to prevent OOM during crash recovery.
+- **Multi-app audio echo**: extra apps (e.g. Discord) are only captured via Process Loopback when the primary stream is actually running in Process Loopback mode, preventing doubled audio during Alt-Tabs or system-loopback fallbacks.
+- **Replay buffer & Disk Replay**: `Snapshot::extend_with` now materializes mixed RAM/Disk snapshots safely during post-roll saves; `DiskStore::prune` no longer drops segments holding zero-duration packets at the oldest timestamp.
+- **Storage quota (`max_storage_gb`)**: favorite clip sizes are now subtracted from the configured limit before selecting non-favorite clips to recycle.
+- **Hotkeys & Settings**: duplicate hotkey detection now compares parsed `HotKey` values (catching `Ctrl+Shift+S` vs `Ctrl+Shift+KeyS` and reordered modifiers) in both config sanitization and the Settings UI; YouTube OAuth sign-in no longer silently writes unrelated unsaved draft settings without reloading the recorder.
+- **Uploads & YouTube**: `parse_url` handles `?query` without a leading `/` and `/` inside query values; `extract_url_from_response` scans past `"url": null` or non-HTTP entries; YouTube chapter descriptions respect YouTube's 10-second minimum chapter rule; YouTube OAuth loopback ignores empty browser preconnects and `/favicon.ico`.
+- **Player & GIF viewer**: dragging middle-cut handles after moving Trim In/Out past them no longer panics (`update_trim` clamps/prunes cuts cleanly); playback speed label now displays `2×` / `0.5×` instead of `2.00××`; `gifplay::clear_rect` uses saturating arithmetic and `play()` exits cleanly on 0-frame files.
 
 ### Performance
 - **The library window uses far less memory**: about 13 MB in Task Manager once the gallery is shown (36–37 MB before) and ~49 MB committed (~53.5 MB), measured on a gallery of 16 clips. Nothing changes on screen:
